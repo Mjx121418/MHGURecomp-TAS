@@ -313,6 +313,7 @@ static uint32_t ldst_word_byte(Cpu *c, uint32_t pc, uint32_t w) {
 
 static uint32_t extra_ldst(Cpu *c, uint32_t pc, uint32_t w) {
     uint32_t I = BIT(w, 22), L = BIT(w, 20), rn = BITS(w, 16, 4), rt = BITS(w, 12, 4), op2 = BITS(w, 5, 2);
+    if (!L && op2 >= 2 && ((rt & 1) || rt >= 14)) bad(pc, w, "doubleword register pair");
     uint32_t off = I ? (BITS(w, 8, 4) << 4) | BITS(w, 0, 4) : RR(c, pc, BITS(w, 0, 4)), wbv;
     int wb;
     uint32_t ea = addr_mode(w, RR(c, pc, rn), off, &wb, &wbv), v = 0;

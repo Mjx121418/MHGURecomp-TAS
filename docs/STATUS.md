@@ -30,8 +30,8 @@ values etc.). No game files or generated code are ever committed (see `.gitignor
 ## Recompiler (tools/)
 
 - `nso.py` ELF32/REL loader; `lifter.py` A32 + VFP; `neon.py` Advanced SIMD (+ AES, CRC32 via helpers);
-  `gen.py` function discovery (.ARM.exidx, symbols, relocs, call targets, fixpoint), recursive descent (literal pools
-  never lifted; pc-relative literal loads folded to constants), jump tables (`add rB, pc, #imm / ldr rT, [rI, rB] /
+  `gen.py` function discovery (.ARM.exidx, symbols, relocs, call targets, fixpoint), recursive descent (tracks literal
+  pools and folds PC-relative literal loads to constants), jump tables (`add rB, pc, #imm / ldr rT, [rI, rB] /
   add pc, rT, rB`, with scheduled instructions in between), computed gotos ("all labels" switch fallback).
 - `test_lift.py` + `test_harness.c`: differential test against Unicorn (UC_CPU_ARM_MAX). 0 mismatches over tens of
   thousands of sampled instructions (incl. all reachable VFP / NEON). Run after every lifter change:
@@ -39,6 +39,27 @@ values etc.). No game files or generated code are ever committed (see `.gitignor
 - `hle_list.py` writes `runtime/hle/hle_symbols.txt` from `HLE_SDK(...)` uses (SDK functions replaced on the host:
   division helpers, memcpy & co).
 - `mtarc.py`: MT Framework ARC v17 list / extract / pack / index.
+
+### Literal pools decoded as instructions (2026-12-02)
+
+AArch32 modules can store constants in literal pools within `.text`. The scanner skips addresses it already
+knows are data. A scan can follow a call to a non-returning function into a literal pool before another path
+marks the word as data. The emitter then uses the cached instruction list, which can still contain that word.
+
+A static audit of MHGU 1.4.0 compared emitted instruction and trap addresses with the generator's final set of
+data addresses. It found 365 overlaps in `sdk` and 76 in `main`. Gameplay reachability remains unverified.
+
+- SDK guest addresses `0x024e85d0` and `0x02711170` decoded as `LDRD`, and `0x026879b4` decoded as `STRD`.
+  All three are literal words following calls to `AbortImpl`. The invalid pairs started at `r15`, so the
+  generated C accessed `c->r[16]`.
+- SDK guest address `0x0271116c` holds `0x0042f188`. A PC-relative load at `0x02711154` reads it to form a
+  string address for `AbortImpl`. The emitter also treated the word as `SUBEQ` writing to the program counter.
+- Main guest address `0x0144e204` holds `0x005f2eb4`. A PC-relative load at `0x0144e15c` reads it as data.
+  The emitter also treated it as `LDRH` and generated a halfword memory read.
+
+The lifter emits a trap for an invalid `LDRD` or `STRD` register pair under the instruction's ARM condition.
+The interpreter checks the same pairs before accessing guest memory. Literal words that decode as valid
+instructions can still be emitted.
 
 ## Runtime (runtime/)
 
