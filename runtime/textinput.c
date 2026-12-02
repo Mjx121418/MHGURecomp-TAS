@@ -109,7 +109,7 @@ bool textinput_event(const SDL_Event *e) {
         return true;
     case SDL_EVENT_KEY_DOWN: {
         SDL_Scancode sc = e->key.scancode;
-        if (sc >= SDL_SCANCODE_F1 && sc <= SDL_SCANCODE_F12) return false;  // (screenshots, MSAA...)
+        if (sc >= SDL_SCANCODE_F1 && sc <= SDL_SCANCODE_F12) return false;  // (screenshots and renderer debugging)
         if ((sc == SDL_SCANCODE_RETURN || sc == SDL_SCANCODE_KP_ENTER) && (e->key.mod & SDL_KMOD_ALT)) return false;
         if ((sc == SDL_SCANCODE_RETURN || sc == SDL_SCANCODE_KP_ENTER) && !e->key.repeat) textinput_key(TI_ENTER);
         else if (sc == SDL_SCANCODE_ESCAPE && !e->key.repeat) textinput_key(TI_CANCEL);

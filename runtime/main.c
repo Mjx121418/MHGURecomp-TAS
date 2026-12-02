@@ -45,7 +45,6 @@ static void boot(const char *root) {
     dispatch_init();
     forge_init();  // (Forge plugins in the mods: runtime/forge.c)
     movelog_init();  // (debug, MHGU_LOG_MOVES: runtime/hle/movelog.c)
-    quickhunt_init();  // (debug, MHGU_QUICKHUNT: runtime/hle/quickhunt.c)
 
     uint32_t stack_size = 0x100000;
     int prio = 44;

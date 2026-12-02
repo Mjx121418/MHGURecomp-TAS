@@ -11,7 +11,7 @@ Status: fully playable, but there may be some bugs. I've played a dozen hunts wi
 
 ## What it adds over the Switch version
 
-- Graphics settings (resolution, MSAA, FXAA, Supersampling, VSync)
+- Display settings (window size and mode, VSync)
 - Supports almost every controller under the sun
 - Experimental KB+M controls
 - Mod support. The vast majority of mods work by dropping them into the `mods` folder, including Forge mods. (see [Mods](#mods))
@@ -94,14 +94,14 @@ inverted axes) apply to it too.
 
 When the game asks for text (names, chat), the keyboard types: Enter confirms, Escape cancels, Ctrl+V pastes.
 
-Other keys: Alt+Enter switches between windowed and full screen, F12 takes a screenshot, F7 cycles MSAA.
+Alt+Enter switches between windowed and full screen. F12 takes a screenshot.
 
 ## Settings
 
 Everything is in `mhgurecomp.ini`; each setting is explained in the file itself. In short:
 
-- `[Display]`: `Mode` (Borderless / Fullscreen / Windowed), `Resolution`, `RenderResolution` (the 3D resolution)
-- `[Anti-aliasing]`: `MSAA` (Off / 2x / 4x / 8x), `FXAA` (On / Off)
+- `[Display]`: `Mode` (Borderless / Fullscreen / Windowed) and `Resolution` (host window or fullscreen mode).
+  The game uses its original docked 1920×1080 render size.
 - `VSync` (On / Off) is under `[Performance]`. The game sets its own frame rate.
 - `[Controls]`: `FaceButtons` (Position / Label)
 - `[Mouse]`: `MouseSensitivity` (1 = default, 0.1 to 10)
@@ -126,7 +126,7 @@ To install a mod, put the mod folder in `mods\`. Remove the folder to uninstall 
   Insert (or the key in Forge's own `config.ini`, if a mod includes Forge's files); use the mouse, keyboard or
   controller in it. While it is open the game gets no controller input. Window positions are kept in
   `forge_imgui.ini`.
-- The port includes resolution settings and a connection fix.
+- The port includes a connection fix for offline play.
 
 ## Building from source
 
@@ -238,11 +238,10 @@ own Vulkan driver (dzn, Vulkan on Direct3D 12) can't create the renderer's pipel
 one with `VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json`. WSLg can't capture the mouse (clicks still work as
 buttons), and screenshots come out black there.
 
-### macOS (work in progress)
+### macOS
 
 Apple Silicon, with Xcode's command line tools and [Homebrew](https://brew.sh). The Makefile picks
 `runtime/platform/darwin.c` when `uname -s` is `Darwin`; rendering goes through MoltenVK (Vulkan on Metal).
-Status: the runtime builds and starts, MoltenVK is found; the game itself has not been recompiled or run on a Mac yet.
 
 ```bash
 brew install sdl3 ffmpeg shaderc vulkan-loader vulkan-headers molten-vk python@3.12
@@ -250,7 +249,7 @@ mkdir -p third_party/vk_mem_alloc && curl -fL -o third_party/vk_mem_alloc/vk_mem
   https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator/v3.4.0/include/vk_mem_alloc.h
 python3.12 -m venv tools/venv && tools/venv/bin/pip install -r tools/requirements.txt
 make gen GAME=../mhgu/game       # as above: the folder holding exefs/ and romfs/
-make -j10 GAME=../mhgu/game      # NULL_GPU=1: without the renderer
+make -j2 GAME=../mhgu/game
 cd build && ./mhgurecomp
 ```
 
@@ -258,6 +257,33 @@ cd build && ./mhgurecomp
 Saves go to `~/Library/Application Support/MHGURecomp/save`, same layout as on Windows and Linux. Under lldb, the
 first touch of each guest page stops with `EXC_BAD_ACCESS`; let the runtime's handler take it with
 `process handle SIGSEGV SIGBUS -n false -p true -s false`.
+
+#### Native gameplay check
+
+From the repository root, set `game` to your v1.4.0 dump. This check starts the rebuilt executable in a fresh
+directory and copies the test save from `run/save` if it exists. The run keeps its own settings, cache and log.
+
+```bash
+(
+  set -e
+  set -o pipefail
+  repo="$PWD"
+  game="$(cd ../mhgu/game && pwd)"
+  make -j2 build/mhgurecomp build/mhgugame.dylib
+  mkdir -p run
+  probe="$(mktemp -d "$repo/run/native-smoke.XXXXXX")"
+  if [ -d "$repo/run/save" ]; then cp -RL "$repo/run/save" "$probe/save"; fi
+  printf 'Run directory: %s\n' "$probe"
+  cd "$probe"
+  MHGU_GAME_DIR="$game" MHGU_GAME_LIB="$repo/build/mhgugame.dylib" \
+    MHGU_CONFIG="$probe/mhgurecomp.ini" MHGU_SAVE_DIR="$probe/save" \
+    MHGU_WINDOW=960x540 MHGU_FPS=1 "$repo/build/mhgurecomp" "$game" 2>&1 | tee log.txt
+)
+```
+
+Reach the title screen, load a character, start a quest from the Village or Hub, play for a while, and quit normally.
+Keep `log.txt` with the outcome of those checks. The log records bundle loading, the Vulkan device and the
+presentation rate.
 
 ## Repository layout
 

@@ -30,24 +30,6 @@ def sanitize(sym):
 
 MOV_LR_PC = 0xE1A0E00F
 
-# Game instructions replaced at generation time: (module, address) -> (expected word, C for that instruction).
-# main 0xdbcd34 / 0xdbcd38: the docked render size, `mov r0, #1920` / `movw r7, #1080` (the constants resolution mods
-# patch), taken from the settings instead (runtime/config.c).
-PATCHES = {
-    ('main', 0xdbcd34): (0xE3A00D1E, '{ extern uint32_t g_render_size[2]; c->r[0] = g_render_size[0]; }'),
-    ('main', 0xdbcd38): (0xE3007438, '{ extern uint32_t g_render_size[2]; c->r[7] = g_render_size[1]; }'),
-    # 2D UI canvas size: mov r7, #1280 (0xdbcd48) / mov r7, #720 (0xdbcd54)
-    ('main', 0xdbcd48): (0xE3A07C05, '{ extern uint32_t g_ui_size[2]; c->r[7] = g_ui_size[0]; }'),
-    ('main', 0xdbcd54): (0xE3A07E2D, '{ extern uint32_t g_ui_size[2]; c->r[7] = g_ui_size[1]; }'),
-    # 3D camera projection aspect ratio and FOV scaling (sCamera / uCamera)
-    ('main', 0x21c36c): (0xEDD11A0E, '{ extern float g_render_aspect; c->v.f[3] = g_render_aspect; }'),
-    ('main', 0x21c370): (0xEE211A02, '{ extern float g_fov_scale; c->v.f[2] = c->v.f[2] * c->v.f[4] * g_fov_scale; }'),
-    ('main', 0x21c3b8): (0xEDD01A0E, '{ extern float g_render_aspect; c->v.f[3] = g_render_aspect; }'),
-    ('main', 0x21c3c0): (0xEE221A01, '{ extern float g_fov_scale; c->v.f[2] = c->v.f[4] * c->v.f[2] * g_fov_scale; }'),
-    ('main', 0xaf44a8): (0xEDD11A0E, '{ extern float g_render_aspect; c->v.f[3] = g_render_aspect; }'),
-    ('main', 0xaf44ac): (0xEE211A02, '{ extern float g_fov_scale; c->v.f[2] = c->v.f[2] * c->v.f[4] * g_fov_scale; }'),
-}
-
 
 class Module:
     def __init__(self, name, path, base):
@@ -86,11 +68,6 @@ class Module:
                 self.unsupported[key] += 1
                 ins = Insn('trap', f'rt_udf(c, {hx(a)}); /* {e} */')
                 ins.cond = None
-            patch = PATCHES.get((self.name, a))
-            if patch:
-                if w != patch[0] or ins.kind != 'op' or ins.cond:
-                    sys.exit(f'{self.name} {a:x}: patch expects {patch[0]:08x}, found {w:08x} (another game version?)')
-                ins.code = patch[1]
             lits = self.lit_refs(w, a)
             ins.reads_pc_table = lits
             self.cache[a] = ins
@@ -387,7 +364,7 @@ class Module:
             if a in labels:
                 out.append(f'L_{a:x}:;')
             ins = self.lift(a)
-            out.append('    ' + self.render(ins, a, jump, refs, tables))
+            out.append('    ' + self.render(ins, a, prev, jump, refs, tables))
             prev = a
         if prev is not None and not self.ends_block(prev):
             out.append('    ' + (jump(prev + 4) if prev + 4 < self.hi else f'rt_udf(c, {hx(prev + 4)});'))
@@ -403,7 +380,7 @@ class Module:
         ins = self.lift(a)
         return ins.cond is None and ins.kind in ('b', 'br', 'ret', 'trap')
 
-    def render(self, ins, a, jump, refs, tables):
+    def render(self, ins, a, prev, jump, refs, tables):
         k, cond = ins.kind, ins.cond
         if k == 'op':
             body = ins.code
@@ -422,6 +399,11 @@ class Module:
             body = f'{ins.code} c->r[14] = {hx(a + 4)}; rt_dispatch(c);'
         elif k == 'ret':
             body = f'{ins.code} return;' if ins.code else 'return;'
+            # An adjacent call set LR to this BX LR. If the callee left LR there, the branch repeats itself
+            # (for example, the SDK's unsigned divide-by-zero path).
+            if (self.word(a) & 0x0FFFFFFF == 0x012FFF1E and prev == a - 4
+                    and self.lift(prev).kind in ('bl', 'blr')):
+                body = f'if (c->r[14] == {hx(a)}) {{ c->pc = {hx(a)}; for (;;) {{}} }} return;'
         elif k == 'br':
             jt = tables.get(a)
             if jt == 'all':

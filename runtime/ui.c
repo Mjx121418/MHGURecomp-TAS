@@ -1,7 +1,7 @@
 // The game window and the host main thread's event loop (the guest runs on its own threads). The window is created
 // before the guest starts so the renderer can attach to it from the game's graphics thread.
 //   MHGU_HIDDEN=1     no visible window (test runs; controls then come only from MHGU_INPUT)
-// Display mode, size and the 3D resolution come from the settings (runtime/config.c, mhgurecomp.ini).
+// The settings control the host window's display mode and size (runtime/config.c, mhgurecomp.ini).
 #include <stdlib.h>
 
 #include <SDL3/SDL.h>
@@ -19,6 +19,7 @@ SDL_Window *ui_window(void) { return window; }
 // The window's size when windowed: the settings' size (or the last windowed size), no larger than the desktop's free
 // area with the window frame.
 static int win_w, win_h;
+static const float picture_aspect = (float)DOCKED_WIDTH / DOCKED_HEIGHT;
 static void fit_desktop(int *w, int *h) {
     SDL_Rect r;
     if (!SDL_GetDisplayUsableBounds(SDL_GetPrimaryDisplay(), &r)) return;
@@ -37,14 +38,13 @@ static void fit_desktop(int *w, int *h) {
 // asked (macOS Stage Manager keeps a strip at the left: 1480x833 came out 1291x833), and the other side follows.
 // Resizing by hand keeps the shape too (the aspect ratio lock set at creation).
 static void fit_picture(void) {
-    float a = (float)g_config.render_w / (float)g_config.render_h;
     int w = 0, h = 0, pw = 0, ph = 0;
     SDL_SyncWindow(window);
     SDL_GetWindowSize(window, &w, &h);
     if (!w || !h || (SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN)) return;
     int fw = w, fh = h;
-    if ((float)w / (float)h > a + 0.01f) fw = (int)((float)h * a + 0.5f);
-    else if ((float)w / (float)h < a - 0.01f) fh = (int)((float)w / a + 0.5f);
+    if ((float)w / (float)h > picture_aspect + 0.01f) fw = (int)((float)h * picture_aspect + 0.5f);
+    else if ((float)w / (float)h < picture_aspect - 0.01f) fh = (int)((float)w / picture_aspect + 0.5f);
     if (fw != w || fh != h) {
         SDL_SetWindowSize(window, fw, fh);
         SDL_SyncWindow(window);
@@ -96,8 +96,7 @@ void ui_init(void) {
     if (getenv("MHGU_HIDDEN")) flags |= SDL_WINDOW_HIDDEN;
     window = SDL_CreateWindow("Monster Hunter Generations Ultimate", win_w, win_h, flags);
     if (!window) FATAL("SDL_CreateWindow: %s\n", SDL_GetError());
-    float a = (float)g_config.render_w / (float)g_config.render_h;
-    SDL_SetWindowAspectRatio(window, a, a);
+    SDL_SetWindowAspectRatio(window, picture_aspect, picture_aspect);
     fit_picture();
     if (g_config.display_mode != DISPLAY_WINDOWED) set_fullscreen(true);
 }

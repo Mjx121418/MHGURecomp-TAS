@@ -36,9 +36,25 @@ values etc.). No game files or generated code are ever committed (see `.gitignor
 - `test_lift.py` + `test_harness.c`: differential test against Unicorn (UC_CPU_ARM_MAX). 0 mismatches over tens of
   thousands of sampled instructions (incl. all reachable VFP / NEON). Run after every lifter change:
   `make test-lift`.
-- `hle_list.py` writes `runtime/hle/hle_symbols.txt` from `HLE_SDK(...)` uses (SDK functions replaced on the host:
-  division helpers, memcpy & co).
+- `hle_list.py` writes `runtime/hle/hle_symbols.txt` from `HLE_SDK(...)` declarations. The native savestate branch
+  has an empty list.
 - `mtarc.py`: MT Framework ARC v17 list / extract / pack / index.
+
+The native savestate branch runs the SDK's recompiled `strlen`, `strcmp`, `strncmp`, and `strcpy`. The loader
+resolves the four imports from each of `main` and `sdk` to their SDK exports. A differential check matched 1,313
+generated C calls against the original A32 code in Unicorn, including unaligned strings, strings ending at a page
+boundary, exact comparison returns, and destination bytes for `strcpy`.
+
+The branch also runs the original SDK memory routines `memcpy`, `memmove`, `memset`, and `memcmp`, plus their
+previously overridden ARM EABI copy, move, set and clear aliases. All 31 imports in `main` and `sdk` resolve to
+their ROM exports. A differential check matched 1,761 calls against Unicorn, including overlapping `memmove`,
+buffers ending at a page boundary, and `memcmp` returning 128 for the bytes 0x90 and 0x10.
+
+The 15 previously overridden integer division and remainder symbols also use their SDK implementations.
+The generator preserves a self-branch when a `BX LR` immediately follows a call that leaves LR pointing at
+that branch. The unsigned divide-by-zero path reaches this case at `0x27f1a24`. The loader resolved all 12
+division imports to the SDK. A differential check matched 4,324 returning calls against Unicorn, including
+register and memory remainder results, and verified the loop in 11 divide-by-zero calls.
 
 ### Literal pools decoded as instructions (2026-12-02)
 
@@ -67,7 +83,7 @@ Ported from LAS, adapted to 32-bit: `kernel.c` (SVCs), `ipc.c`, `loader.c` (REL 
 `romfs.c` (**virtual RomFS** built in memory from the loose `romfs/` folder; mod folders `mods/<name>/romfs/`
 layer on top: `mods.c`), services (`fs`, `am`, `misc` (acc, set, pctl, aoc, hid service), `time`, `audio` (LAS's
 audren mixer; REV4 output layout fixed)), HLE: `vi.c`, `nvn_boot.c`, `ngc.c` (no profanity filter), `input.c`
-(nn::hid at API level), `offline.c` (bcat / friends / applets as an offline console), `libc.c`.
+(nn::hid at API level), and `offline.c` (bcat / friends / applets as an offline console).
 NVN layer: `nvn/nvn.h` (argument adapter `nvn_args.c`: signature strings, 'l' = 64-bit, 'f' = float),
 `objects.c`, `cmdbuf.c` ported from LAS. Renderer: `nvn/vulkan/` (Vulkan 1.2, see `vk.h`): render pass objects +
 framebuffers cached by view, every image in GENERAL layout with full barriers between passes, all fixed-function
@@ -75,6 +91,17 @@ state in the pipeline key, descriptor sets from per-submission pools, guest vert
 per submission (the 2.5 GB heap is not imported), textures change-detected with page write tracking
 (MEM_WRITE_WATCH). `NULL_GPU=1 make` builds the null renderer instead. Shader global memory (LDG/STG) reads zeros
 (logged if a shader uses it). Window and controls: `ui.c`, `host_input.c`.
+
+## Native savestate qualification (2026-12-02)
+
+The rebuilt arm64 executable and bundle shared game library ID `174f40b53e257e90`. The Apple M2 smoke log shows
+the bundle loading, a 1920×1080 Vulkan swapchain, the copied save mounting, and a median sampled rate of 30.0 FPS
+through the last logged frame (6451). The player confirmed entering a quest from the Hub and playing for a while
+before quitting. The log ended on the normal window-close path. [Native gameplay check](../README.md#native-gameplay-check)
+
+A separate Linux ARM64 run used the null renderer and `-O0` generated code. Frame-based A presses loaded the
+copied save and reached the original town update at `0x8bd0fc`. The harness stopped the run after 1,280 logged
+frames. The Linux test build used ARM64 signal register fields in a temporary copy of the Linux host adapter.
 
 ## Progress (2026-10-20)
 
@@ -96,25 +123,20 @@ Fixed on the way (2026-10-20):
 - Movies: tight NV12 (the game copies Y then UV right after it) into the game's own Buffer memory.
 - Performance: device-local vertex cache refreshed per written page (page write tracking): guest copies went from
   ~880 MB/s to ~8 MB/s; mailbox presentation (FIFO with 2 images held the game at ~26 fps).
-- Settings: mhgurecomp.ini in the game folder (runtime/config.c; written with the defaults when missing): Mode = Fullscreen /
-  Windowed / Borderless, Resolution = WxH or Desktop, RenderResolution = Auto or WxH, FPS = 30..240, VSync. Alt+Enter
-  toggles windowed / full screen. The 3D resolution is the game's own docked render size (main 0xdbcd34 / 0xdbcd38,
-  `mov` 1920 / 1080, the constants the 4K-2K mod patches): tools/gen.py PATCHES makes those two instructions read
-  g_render_size. Overrides for test runs: MHGU_CONFIG=<file>, MHGU_WINDOW=WxH (windowed), MHGU_RENDER=WxH,
-  MHGU_MSAA=1|2|4|8, MHGU_FXAA=0|1, MHGU_PAD_POSITIONAL=0|1. [Controls] FaceButtons = Position (default: the Switch
+- Display settings in `mhgurecomp.ini` control the host window. `Mode` selects Fullscreen, Windowed or Borderless,
+  `Resolution` selects WxH or Desktop, and Alt+Enter toggles fullscreen. The native savestate branch lifts the original
+  docked render size (1920×1080 at `0xdbcd34` and `0xdbcd38`) and UI canvas (1280×720 at `0xdbcd48` and
+  `0xdbcd54`). The original camera routines load the camera's aspect field and perform the FOV calculation.
+  Vulkan uploads the game's UI constants and fits the presented image to the host window.
+  Overrides for test runs: MHGU_CONFIG=<file>, MHGU_WINDOW=WxH (windowed),
+  MHGU_PAD_POSITIONAL=0|1. [Controls] FaceButtons = Position (default: the Switch
   layout, right button A) or Label (the letter on the button, via SDL_GetGamepadButtonLabel).
-- MSAA (settings MSAA = Off / 2x / 4x / 8x, F7 or MHGU_CONTROL "msaa <n>" switches it live; exec.c "MSAA"): passes
-  whose depth target has the 3D resolution render into multisampled companions (TexBackend.ms) while those hold the
-  target's contents or are cleared at the pass start (a look-ahead over the command list: leading_clears); a target
-  is resolved only when something reads it (lazy: vk_ms_resolve). Colour: vkCmdResolveImage; depth / stencil: a copy
-  into a sampleable multisampled image + a shader writing sample 0 (stencil via VK_EXT_shader_stencil_export). NVN
-  alpha tests (> >= < <=) become sample coverage (gl_SampleMask, ShaderKey.alpha_coverage). Cut-outs the game does
-  with its own discard stay hard-edged. R9 270X, village, 1080p: 56 fps off, 35 at 2x, 28 at 4x, 18 at 8x. Measured
-  with MHGU_CONTROL "gpuprof" (GPU timestamps per pass): the multisampled passes cost ~3 ms more at 4x, a colour
-  resolve ~1.6 ms, the depth / stencil resolve ~9 ms (the driver decompressing it; Vulkan 1.2 render pass resolves
-  were as slow, and a sampleable multisampled image loses its compression: passes several times slower).
-- FXAA (settings FXAA = On / Off): the game's FXAA pass is recognised by its fragment shader's code hash
-  (FXAA_FS_HASH, exec.c) and becomes a copy of its input when off.
+- Vulkan uses the sample counts from the game's NVN texture descriptors. Shader translation implements the game's
+  alpha test as a fragment discard. The former host MSAA option created multisampled companions for selected
+  render targets, resolved them when read, and converted some alpha tests to sample coverage. On an R9 270X
+  in the village at 1080p it measured 56 fps off, 35 at 2x, 28 at 4x, and 18 at 8x.
+- The game's FXAA shader follows the regular Vulkan draw path. The former FXAA toggle matched the fragment shader's
+  hash and substituted a texture copy when disabled.
 - Frame rate: the settings' FPS or MHGU_FRAMERATE (default 60, 30..240) writes the engine's target fps (float at +0x3c of the object in
   global 0x2326764, the field theboy181's 60fps patch sets) each frame. Above the monitor's refresh rate it needs
   VSync = Off: see "Frame rates above 60". MHGU_VSYNC=0/1 overrides the setting: no vsync / classic vsync.
@@ -394,10 +416,10 @@ Known gaps that remain:
    per-item code), so adding entries means extending its item tables, text and handlers: find how the Options list
    is built (fnnew while opening it, the gmd its labels come from) and judge the effort. Fallback: the port's own
    overlay panel (item 7) opened in game with a key / controller combination; settings that need a restart
-   (resolution, MSAA) say so.
+   (such as the starting window size) say so.
 9. Other aspect ratios: 16:10, and ultrawide (21:9, 32:9, anything wider than 16:9). Not narrower than 16:10 (4:3):
-   the HUD has no room. The game renders 16:9 (1280x720 scaled by the resolution patch, gen.py PATCHES); check
-   what the port does with a non-16:9 window now (stretch / bars). Needed: the 3D camera's aspect (projection
+   the HUD has no room. The native savestate branch scales the original 16:9 picture to fit the host window.
+   Rendering at wider aspect ratios requires the 3D camera's aspect (projection
    matrix: Hor+ for wider, more view to the sides; for 16:10 Vert+, a little more height, or bars), render targets
    and viewports at the new size, screen-space effects that assume 16:9, and the HUD / menus: anchored to the
    edges where the game supports it, else kept 16:9 in the middle. Cutscenes and movies stay 16:9 with bars.
@@ -439,10 +461,8 @@ nativeNX/ folder; names match in any case; new files are added (GU Rebalanced ad
 IPSwitch .pchtxt and IPS / IPS32 (<build id>.ips) patches, matched to main / sdk by build id; offsets are the module's
 memory offsets (pchtxt with offset_shift 0x100, as all of theboy181's: 0xBBCD34 = runtime 0xdbcd34). Only data patches
 (rodata / data) are applied; code patches can't be (the code is compiled ahead and literal pools are folded in), the
-log lists them: "[mods] <mod>: <file> for main: ... code patch(es) NOT applied (at ...)". The three common MHGU exefs
-mods are covered by the port itself: 4K-2K = ini resolution (gen.py PATCHES at the same two instructions), 60fps = ini
-frame rate, Connecting-Error-Fix = nifm HLE'd as no internet. A code mod someone needs can become a gen.py PATCHES
-entry (or a build option that reads .pchtxt at `make gen`). Order: folder names, or mods\load_order.txt; '_' prefix
+log lists them: "[mods] <mod>: <file> for main: ... code patch(es) NOT applied (at ...)". The upstream 4K-2K
+setting used the docked resolution instruction sites listed above. Order: folder names, or mods\load_order.txt; '_' prefix
 skips a folder. Log lines: "[mods] <mod>: romfs <path>", "[romfs] mod <path>: <n> files".
 
 Forge plugins (runtime/forge.c, interp.c; 2026-10-21): Forge (github.com/Fexty12573/forge) is a loader for code mods:
@@ -545,8 +565,8 @@ Controls: see `runtime/host_input.c` (keyboard and mouse: WASD, mouse look (rela
 over 25 ms as the right stick tilt, offset past the camera's round ~39% stick dead zone; ini [Mouse] MouseSensitivity), clicks = X / A, Space / R = B / Y, Tab / T = ZL / ZR,
 arrows = d-pad, Ctrl / Alt = stick clicks, Enter = Plus; SDL gamepads, face
 buttons by position (Switch layout) or label: ini FaceButtons;
-F12 screenshot, F11 8-frame burst -> shots\ in the game folder; Alt+Enter windowed / full screen; F7 cycles MSAA). Display mode,
-resolution and anti-aliasing: mhgurecomp.ini (delete it to get the defaults back).
+F12 screenshot, F11 8-frame burst -> shots\ in the game folder; Alt+Enter windowed / full screen). Set the display
+mode and window size in mhgurecomp.ini.
 Game folder: where the settings, caches, mods\, shots\ and log.txt are: the exe's folder when started on its
 own (build\ itself holds only what the build makes; compiler files go to obj\). MHGU_HOME=<folder> moves them there
 (run-game.bat: run\, test scripts: testsave\home); the game files are still read from data\ beside the exe.
@@ -559,10 +579,13 @@ controller, frames = presented frames; e.g. `300:A:10`), `MHGU_NAME` (answers ev
 `MHGU_CONTROL=ctl.txt` (drive a running game: append lines `A`, `DOWN 8`, `STICK_UP 60`, `shot name` -> shots/name.png;
 `X 6 25` = X for 6 frames from 25 frames on, lines written together form a timed sequence; `fntrace lo hi n`;
 `fnnew lo hi [learn ms]` = log only the first call of each function in [lo, hi) not seen while learning, to find what an
-event runs; `peek` / `poke` / `memsave` / `find` for guest memory), `MHGU_QUICKHUNT=<quest number>` (from start-up
-straight into that quest: A through the menus to the save's town, then the quest is ordered and departed on;
-runtime/hle/quickhunt.c has how the game departs), `MHGU_LOG_MOVES=1` (the player's actions and command table
+event runs; `peek` / `poke` / `memsave` / `find` for guest memory), `MHGU_LOG_MOVES=1` (the player's actions and command table
 changes, runtime/hle/movelog.c),
 `MHGU_SHOT_AT=<frames>`, `MHGU_FPS=1`, `MHGU_VK_STATS=1`, `MHGU_VK_VALIDATION=1`, `MHGU_SYNC_SHADERS=1`, `MHGU_PIPE_WAIT_MS=n`,
 `MHGU_NO_PROGRAM_CACHE=1`, `MHGU_SAVE_GLSL=1`.
 `python tools/disasm.py <game dir> <addr | module:symbol> [count] [before]` disassembles guest code.
+
+The former `MHGU_QUICKHUNT` shortcut injected A presses through the menus and hooked the town update at `0x8bd0fc`.
+It wrote the quest number to `sQuestSelector + 0xd68` and set the ordered and departure bits at `+0xd65`. The game
+normally orders the quest at the counter (`0x984e94`). The selector update (`0x5b7b94`) turns the departure bit into
+a one-update request (`+0x1e0 = 4`) that the town handles through its departure method (`0x8c02a4`).

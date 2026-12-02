@@ -94,12 +94,6 @@ static bool add_step(const char *name, uint64_t start, uint64_t len) {
     return true;
 }
 
-// Press BUTTON (as in MHGU_INPUT) from the next presented frame for `frames` frames. UI thread only (with
-// host_input_update), like the control file.
-bool host_input_press(const char *button, unsigned frames) {
-    return add_step(button, g_present_count + 1, frames);
-}
-
 static void script_parse(void) {
     nscript = 0;
     const char *s = getenv("MHGU_INPUT");
@@ -151,7 +145,6 @@ static void control_poll(void) {
             done = ftell(f);
             char cmd[32] = "", arg[256] = "", arg2[200] = "";
             if (sscanf(line, "%31s %255s %199s", cmd, arg, arg2) < 1) continue;
-            if (!strcmp(cmd, "msaa")) { void vk_set_msaa(uint32_t); vk_set_msaa((uint32_t)atoi(arg)); continue; }
             if (!strcmp(cmd, "gpuprof")) { extern volatile int g_gpuprof_request; g_gpuprof_request = 1; continue; }
             if (!strcmp(cmd, "dump")) { g_dump_request = atoi(arg) > 0 ? atoi(arg) : 1; continue; }
             if (!strcmp(cmd, "memsave")) {  // memsave <guest hex address> <hex bytes> <file>: raw guest memory to a file
@@ -359,9 +352,6 @@ void host_input_event(const SDL_Event *e) {
                 g_burst_left = 8;
             } else if (e->key.scancode == SDL_SCANCODE_F10) {
                 g_dump_request = 2;  // (debug) every render pass of the next 2 frames, as "dump 2"
-            } else if (e->key.scancode == SDL_SCANCODE_F7) {  // MSAA off / 2x / 4x / 8x (to compare; the settings set it)
-                void vk_cycle_msaa(void);
-                vk_cycle_msaa();
             } else if (e->key.scancode == SDL_SCANCODE_F8) {  // (debug) shadow-pass scissors: as set / none / mirrored
                 extern volatile int g_shadow_scissor_mode;
                 g_shadow_scissor_mode = (g_shadow_scissor_mode + 1) % 3;
@@ -469,7 +459,6 @@ void host_input_update(void) {
     if (nscript < 0) script_parse();
     rumble_update();
     control_poll();
-    quickhunt_poll();  // (debug, MHGU_QUICKHUNT: runtime/hle/quickhunt.c)
     textinput_update();
     uint64_t b = 0;
     int lx = 0, ly = 0, rx = 0, ry = 0;
