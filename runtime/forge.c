@@ -215,8 +215,8 @@ static uint32_t hook_install(uint32_t target, uint32_t detour, uint32_t original
 }
 
 // (debug) A hook made the way a plugin makes one: MHGU_FORGE_TESTHOOK=<runtime hex address> hooks that function at
-// start-up, before the cheats are applied; the control file's "testhook <address>" while the game runs, after them
-// (as plugins hook, from forge_onLoad). The detour logs its first calls and runs the original through its trampoline.
+// start-up. The control file's "testhook <address>" installs the hook while the game runs. The detour logs its
+// first calls and runs the original through its trampoline.
 static uint32_t test_target, test_tramp;
 static int test_calls;
 

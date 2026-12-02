@@ -385,7 +385,6 @@ static void filesystem(Service *s, IpcReq *req, IpcResp *resp) {
         uint32_t mode = IN(uint32_t, 0);
         if (q && !q->created && q->deleted) { resp->result = FS_PATH_NOT_FOUND; break; }
         bool fresh = q && q->created;  // (opens the uncommitted new content)
-        if (!fresh && strstr(fs->root, "/save_")) { void bonus_fill(const char *); bonus_fill(p); }  // (bonus.c)
         int fd = open(fresh ? tmp : p, ((mode & 2) ? O_RDWR : O_RDONLY) | O_BINARY);
         if (fd < 0) { resp->result = errno_result(); break; }
         HostFile *f = calloc(1, sizeof *f);

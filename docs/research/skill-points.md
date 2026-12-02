@@ -1,8 +1,8 @@
 # Armor skill points: where the game totals them (2026-10-24)
 
 Goal: double the skill points from armor, talismans and decorations (all equipment), without touching the data
-tables (MHGU Rebalanced replaces `loc/arc/resident.arc`, which holds the skill tables). Done as cheats (extras/cheats,
-runtime/cheats.c). Addresses are runtime addresses (image offset + 0x200000); Atmosphere cheats use the image offset
+tables (MHGU Rebalanced replaces `loc/arc/resident.arc`, which holds the skill tables). The cheat files are in
+`extras/cheats`. Addresses are runtime addresses (image offset + 0x200000). Atmosphere cheats use the image offset
 (runtime - 0x200000: the wiki's "Always Lucky" writes `mov r0, #1` at 0x3822DC over `bl hasSkill(0xfb)` at runtime
 0x5822dc). Main's build id: `fb08f1d20fd1204fe7070672777f869b`.
 
@@ -46,8 +46,8 @@ adds the talisman's plain points once more (x3); patching its adds to `add r2, r
     04000000 000E024C E0822080
     04000000 000E0258 E0820080
 
-Shipped as extras/cheats/Skill points x2.txt (both parts in one cheat). The port runs it since cheat support
-(runtime/cheats.c: the changed function f_2df824 runs in the interpreter).
+Both parts are in `extras/cheats/Skill points x2.txt`. The former cheat loader ran the modified function
+`f_2df824` in the interpreter.
 
 ## Doubling only positive points
 

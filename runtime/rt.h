@@ -58,14 +58,6 @@ const char *loader_symbol_at(uint32_t addr, uint32_t *offset);
 typedef void (*HostFn)(Cpu *c);
 void dispatch_init(void);
 GuestFn dispatch_lookup(uint32_t addr);
-// The entry of the recompiled function whose code holds addr: the nearest entry at or below it (0: none), and the
-// next entry above it in *next (0: none, it is the module's last).
-uint32_t dispatch_function_at(uint32_t addr, uint32_t *next);
-// From now on run the function at entry (its code: [entry, end)) in the interpreter, which reads the code in guest
-// memory: for code changed while the game runs (cheats, runtime/cheats.c), which the recompiled function would not
-// see. Calls that are already running finish in the recompiled code. 1: done, 0: it already was, -1: no function
-// there, or too many.
-int dispatch_interpret(uint32_t entry, uint32_t end);
 uint32_t hle_register(const char *name, HostFn fn);  // returns a fake guest address
 HostFn hle_lookup_impl(const char *name);
 void hle_override(uint32_t guest_addr, HostFn fn, const char *name);
@@ -78,9 +70,7 @@ uint32_t fnhook_get(uint32_t addr);
 void fnhook_call_original(Cpu *c, uint32_t addr);
 void fnhook_add_trampoline(uint32_t at, uint32_t addr, bool original);
 // A hook that writes over a function's first two words in guest memory (Forge's `ldr pc, [pc, #-4]; .word detour`)
-// keeps the words it replaced here (the first time: the originals), so the interpreter runs the function's own code
-// when it is interpreted (dispatch_interpret) and the hook's original calls it. fnhook_entry_word: the kept word at
-// pc, if pc is one of them.
+// keeps the original words here. The interpreter can retrieve them with fnhook_entry_word.
 void fnhook_keep_entry(uint32_t addr, uint32_t w0, uint32_t w1);
 bool fnhook_entry_word(uint32_t pc, uint32_t *w);
 void rt_fatal_trace(void) __attribute__((noreturn));

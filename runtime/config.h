@@ -5,32 +5,16 @@
 enum { DISPLAY_WINDOWED, DISPLAY_FULLSCREEN, DISPLAY_BORDERLESS };
 enum { FACE_POSITION, FACE_LABEL };
 
-// [Monster HP]: factors on the HP multiplier of Hub-type quests' large monsters
-#define HP_QUESTS_MAX 256
-#define HP_SCALE_MIN 0.05f
-#define HP_SCALE_MAX 20.0f
-typedef struct {
-    float scale[4];  // by the number of hunters (index: hunters - 1)
-    float village;   // Village quests posted in the Hub / Pub: this first, then scale ([Village Quests] HubHP)
-    int quests;
-    struct { uint32_t quest; float scale[4]; } quest[HP_QUESTS_MAX];  // per quest, in place of scale
-} HpScale;
-
 typedef struct {
     int display_mode;         // DISPLAY_*
     int width, height;        // screen / window size (Fullscreen: the monitor mode)
     int render_w, render_h;   // the game's 3D resolution (16:9)
-    int fps;                  // frame rate cap: 30..240
     int vsync;                // 1: present without tearing (mailbox / FIFO, at most the refresh rate), 0: immediate
     int msaa;                 // samples of the 3D scene: 1 (off), 2, 4, 8
     int fxaa;                 // the game's own FXAA pass: 1 on, 0 off
     int face_buttons;         // FACE_*: controller face buttons by position (the Switch layout) or by their labels
     int ldn_port;             // local play: the port a hosted hub listens on (TCP; UDP for LAN search)
     char ldn_join[256];       // local play: hosts to search besides the LAN (host[:port], comma separated)
-    int sync_small_monsters;  // multiplayer: small monsters synced like large ones (runtime/net/emsync.c)
-    int bonus_content;        // free downloads copied from a donor save into saves without any (runtime/services/bonus.c)
-    int village_in_hub;       // L / R at the Hub's / Pub's quest counter switch to Village quests (runtime/hle/villagehub.c)
-    HpScale hp;               // large monster HP in Hub-type quests (runtime/hle/hpscale.c)
     float mouse_sensitivity;  // mouse look: the speed for full right stick tilt is divided by it (runtime/host_input.c)
     float aspect_ratio;       // 0 for auto (match render size), or explicit aspect ratio (e.g. 32.0f/9.0f)
     float fov;                // 3D camera FOV scale multiplier (1.0 = default Hor+)

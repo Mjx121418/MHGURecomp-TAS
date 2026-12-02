@@ -7,7 +7,6 @@
 #include <SDL3/SDL.h>
 
 #include "config.h"
-#include "mods.h"
 #include "rt.h"
 
 void backend_quit(void);  // (runtime/nvn: vulkan/device.c, backend_null.c)
@@ -122,6 +121,5 @@ int ui_run(void) {
             } while (SDL_PollEvent(&e));
         }
         host_input_update();
-        cheats_frame();
     }
 }

@@ -1,5 +1,4 @@
-// AArch32 interpreter for guest code that was not recompiled ahead of time: Forge plugins (runtime/forge.c), loaded
-// at run time from the mods, and game functions whose code cheats changed (runtime/cheats.c, dispatch_interpret).
+// AArch32 interpreter for Forge plugins (runtime/forge.c), loaded at run time from mods.
 // It works on the same Cpu state as the recompiled code and follows the lifter
 // (tools/lifter.py, tools/neon.py) instruction by instruction, so both run guest code the same way.
 #pragma once

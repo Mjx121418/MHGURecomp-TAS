@@ -543,8 +543,6 @@ static bool shot_frame(uint64_t f) {
 }
 
 void backend_present(NvnTexture *t) {
-    extern void vi_apply_framerate(void);
-    vi_apply_framerate();
     vk_lock();
     TexBackend *b = vk_tex(t, true);
     b->presented = true;
@@ -600,9 +598,9 @@ void backend_present(NvnTexture *t) {
     if (fps && prev && nft < 1024) ft[nft++] = (float)((now - prev) / 1e6);
     prev = now;
     if (now - t0 >= 2000000000ull) {
-        if (fps && nft) {  // pacing: percentiles, and hitches = frames taking more than 1.5 frame periods of the target
+        if (fps && nft) {  // percentiles and hitches relative to the original 30 fps target
             for (int i = 1; i < nft; i++) { float v = ft[i]; int j = i; for (; j > 0 && ft[j - 1] > v; j--) ft[j] = ft[j - 1]; ft[j] = v; }
-            float period = 1000.0f / (float)(g_config.fps > 0 ? g_config.fps : 60);
+            const float period = 1000.0f / 30.0f;
             int hitches = 0;
             for (int i = 0; i < nft; i++) hitches += ft[i] > 1.5f * period;
             LOG("[vk] %.1f fps (frame %llu) | frame ms p50 %.1f p95 %.1f p99 %.1f max %.1f | %d over %.1f ms\n",

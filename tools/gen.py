@@ -46,13 +46,6 @@ PATCHES = {
     ('main', 0x21c3c0): (0xEE221A01, '{ extern float g_fov_scale; c->v.f[2] = c->v.f[4] * c->v.f[2] * g_fov_scale; }'),
     ('main', 0xaf44a8): (0xEDD11A0E, '{ extern float g_render_aspect; c->v.f[3] = g_render_aspect; }'),
     ('main', 0xaf44ac): (0xEE211A02, '{ extern float g_fov_scale; c->v.f[2] = c->v.f[2] * c->v.f[4] * g_fov_scale; }'),
-    # Per-monster network receive (push {r4, r5, fp, lr}): runtime/net/emsync.c may drop a small monster's message
-    ('main', 0x2cb120): (0xE92D4830, '{ extern int emsync_filter(Cpu *); if (emsync_filter(c)) { c->pc = c->r[14]; return; } '
-                                     'uint32_t ea = c->r[13] - 16u; ST32(ea, c->r[4]); ST32(ea + 4u, c->r[5]); '
-                                     'ST32(ea + 8u, c->r[11]); ST32(ea + 12u, c->r[14]); c->r[13] = ea; }'),
-    # uScheduler's update (push {r4, lr}): runtime/hle/evskip.c speeds up an event camera pan when A is pressed
-    ('main', 0xb66164): (0xE92D4010, '{ extern void evskip_update(Cpu *); evskip_update(c); '
-                                     'uint32_t ea = c->r[13] - 8u; ST32(ea, c->r[4]); ST32(ea + 4u, c->r[14]); c->r[13] = ea; }'),
 }
 
 

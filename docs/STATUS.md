@@ -202,7 +202,12 @@ ones are left alone. Tested with a new character's arrival in Bherna (event_v002
 greeting about a second later, the dialogue then advances normally. Other events (new facility / NPC pans, story
 scenes with dialogue in the middle) not tested.
 
+On the native savestate branch, `uScheduler::update` starts with the recompiled ROM instruction.
+
 ## Small monsters synced in multiplayer (2026-10-21)
+
+On the native savestate branch, the per-monster receive routine starts with its recompiled ROM instruction.
+The log below documents the former sync override.
 
 The original game syncs small monsters' HP / deaths only; each player's game runs their AI, so players see them in
 different places. runtime/net/emsync.c makes the first player in a zone their master (the game's own large-monster
@@ -234,6 +239,9 @@ looked Linux-only (it is per character: the Linux tester and the test save had S
 
 ## Monster HP by the number of hunters (2026-10-21)
 
+The native savestate branch uses the original difficulty table getter. The notes below describe the
+former HP multiplier and the auxiliary messages that shared it between players.
+
 ini [Monster HP]: factors on large monsters' HP in Hub-type quests for 1-4 hunters (default 1 = original), plus
 `Quest<number> = f1, f2, f3, f4` to set one quest apart. Only HP changes. A quest gives each large monster a row
 of the difficulty table (resident.arc enemy\resident\em_nando_tbl, "NAN": u32 magic, version, row count, then rows
@@ -249,6 +257,9 @@ clients use them while in that hub. Data: sQuest *0x1a8ad90 (+0xa4 cQuestData, +
 exclusion and 3-4 hunters not tested in game. MHGU_LOG_HPSCALE=1 also logs the resulting max HP.
 
 ## Village quests in the Hub (2026-10-22)
+
+The native savestate branch uses the original quest counter routines. The notes below describe the former
+Village quest menu and HP override.
 
 ini [Village Quests] VillageQuestsInHub = On (default): at the Hub's or the Hunters' Pub's quest counter, L / R in
 the rank menu or the star menu switch to the Village quests (the village counter's own menus: Training, Low 1-6,
@@ -297,6 +308,9 @@ create made to fail after the delete (game aborts as on the Switch, `system` kee
 tested: a real NAS, Linux, Proton.
 
 ## Frame rates above 60 (2026-10-21)
+
+On the native savestate branch, the game sets its own frame-rate target. The host display adapter supplies
+60 Hz VSync events. The notes below describe the former FPS override.
 
 ini [Performance] FPS = 30..240 (default 60), VSync = On / Off (default On). The engine's own limiter (main
 0xda5d00) sleeps to the target in its system object (+0x3c; the 90 / 120 fps cheat codes, `[main+0x18A6210]+0x243C`,
@@ -472,6 +486,8 @@ trampolines (InputText callbacks, size constraints, list getters), mirrors of st
 ImGui plugins at once are written but not exercised by that plugin. MHGU_CONTROL for tests: `sdlkey [ctrl+]<key>`,
 `sdltext <text>`, `mouse <x> <y> [click]`; `mousemove <x> <y> <ms>` moves the camera as mouse look does.
 
+The following notes document the former cheat-file loader and its interpreter redirection.
+
 Cheats (runtime/cheats.c, 2026-10-24): Atmosphere-format cheat codes (as Ryujinx and a modded Switch read them) from
 every .txt in cheats\ beside mods\ (MHGU_CHEATS_DIR; '_' prefix skips a file), all on; "[Name]" starts a cheat, "{Name}"
 a master code (run first), '#' / "//" lines are comments (Atmosphere itself rejects those). The VM is written from
@@ -509,6 +525,9 @@ and both Double Talisman passes' `ldrsb` -> the same through two more stubs ther
 and Skill +2 active): base tree 35 (Handicraft) = 1,2,2 + talisman 8 (+2) = 15; positive only 2,4,4,16 (+2) =
 28, its negatives unchanged (-5 +2 = -3); full x2 the same positives, negatives -10 +2 = -8.
 
+The native savestate branch reads the save supplied by the player directly. The following notes describe
+the earlier donor-save feature.
+
 Bonus content (runtime/services/bonus.c, 2026-10-21): the free downloads (event / challenge quests, item packs,
 Palicos) live in the shared part of the save file, not in the game files, and Capcom's server (meteor.capcom.co.jp)
 is out of reach. So they are copied from a save that has them: put that save's `system` file in bonus\ in the game folder (next
@@ -527,8 +546,8 @@ over 25 ms as the right stick tilt, offset past the camera's round ~39% stick de
 arrows = d-pad, Ctrl / Alt = stick clicks, Enter = Plus; SDL gamepads, face
 buttons by position (Switch layout) or label: ini FaceButtons;
 F12 screenshot, F11 8-frame burst -> shots\ in the game folder; Alt+Enter windowed / full screen; F7 cycles MSAA). Display mode,
-resolution, anti-aliasing and frame rate: mhgurecomp.ini (delete it to get the defaults back).
-Game folder: where the settings, caches, mods\, bonus\, shots\ and log.txt are: the exe's folder when started on its
+resolution and anti-aliasing: mhgurecomp.ini (delete it to get the defaults back).
+Game folder: where the settings, caches, mods\, shots\ and log.txt are: the exe's folder when started on its
 own (build\ itself holds only what the build makes; compiler files go to obj\). MHGU_HOME=<folder> moves them there
 (run-game.bat: run\, test scripts: testsave\home); the game files are still read from data\ beside the exe.
 

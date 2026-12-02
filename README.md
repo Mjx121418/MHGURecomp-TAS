@@ -12,15 +12,9 @@ Status: fully playable, but there may be some bugs. I've played a dozen hunts wi
 ## What it adds over the Switch version
 
 - Graphics settings (resolution, MSAA, FXAA, Supersampling, VSync)
-- Frame rate cap anywhere between 30-240 fps
 - Supports almost every controller under the sun
 - Experimental KB+M controls
-- Optional: small monsters are properly synced between players in multiplayer
-- Optional: monster HP scaling by playercount
-- Fast-forward unskippable cutscenes by pressing A
-- Optional: village quests are playable in multiplayer (press L/R at the quest counter), with appropriately re-scaled monster HP
 - Mod support. The vast majority of mods work by dropping them into the `mods` folder, including Forge mods. (see [Mods](#mods))
-- Cheat codes in the same format as Ryujinx and Atmosphère, in the `cheats` folder (see [Cheats](#cheats))
 
 ## Requirements
 
@@ -71,7 +65,6 @@ If the files are missing or the wrong version, a message box says so.
 | Log | `log.txt` next to the exe (look here first when something goes wrong) |
 | Screenshots | `shots\` next to the exe (F12) |
 | Mods | `mods\` next to the exe: one folder per mod (see below) |
-| Cheats | `cheats\` next to the exe: `.txt` files with cheat codes (see below) |
 | Shader cache | `cache\` next to the exe (safe to delete; the first minutes after that may stutter) |
 
 To move an existing Switch save over, put its `system` and `system_backup` files in
@@ -109,15 +102,10 @@ Everything is in `mhgurecomp.ini`; each setting is explained in the file itself.
 
 - `[Display]`: `Mode` (Borderless / Fullscreen / Windowed), `Resolution`, `RenderResolution` (the 3D resolution)
 - `[Anti-aliasing]`: `MSAA` (Off / 2x / 4x / 8x), `FXAA` (On / Off)
-- `[Performance]`: `FPS` (30 to 240), `VSync` (On / Off; above your monitor's refresh rate, turn VSync off)
+- `VSync` (On / Off) is under `[Performance]`. The game sets its own frame rate.
 - `[Controls]`: `FaceButtons` (Position / Label)
 - `[Mouse]`: `MouseSensitivity` (1 = default, 0.1 to 10)
-- `[Multiplayer]`: `Port`, `Join` (addresses of hosts outside your LAN), `SyncSmallMonsters`
-- `[Monster HP]`: HP factors for 1 to 4 hunters in Hub quests, and per-quest exceptions (default: all 1, the
-  original game)
-- `[Village Quests]`: `VillageQuestsInHub` (default On), `HubHP` (default 2.0: Village quests posted in the Hub
-  multiply their monsters' HP by this first, then by the `[Monster HP]` factor)
-- `[Bonus Content]`: `BonusContent` (default On), see below
+- `[Multiplayer]`: `Port`, `Join` (addresses of hosts outside your LAN)
 
 ### Multiplayer
 
@@ -126,12 +114,6 @@ Over LAN or a VLAN, this should work out of the box.
 Over the internet, the host needs to forward the right port (39500 TCP/UDP by default), the client needs to configure the host's IP address in their .ini file. (`Join = xxx.xxx.xxx.xxx`)
 
 Choose the "Local Wireless" multiplayer options, as this port pretends to be a local nearby Switch with a wireless connection. The online options are unavailable and are unnecessary.
-
-### Bonus content
-
-By default, the `bonus` subfolder in releases contains a savegame with all the free online content (event quests, item packs, palicoes), which will be copied into your savegame when the game starts the 2nd time.
-
-If you don't want this, set `BonusContent = Off` or don't provide a savegame in the `bonus` subfolder. You can also provide your own savegame instead if you want. Note that this port will not attempt to copy bonus content if such bonus content already exists.
 
 ### Mods
 
@@ -144,29 +126,7 @@ To install a mod, put the mod folder in `mods\`. Remove the folder to uninstall 
   Insert (or the key in Forge's own `config.ini`, if a mod includes Forge's files); use the mouse, keyboard or
   controller in it. While it is open the game gets no controller input. Window positions are kept in
   `forge_imgui.ini`.
-- You do not need any resolution, FPS cap or connection fix mods. These features are included with this port.
-
-### Cheats
-
-Put `.txt` files with cheat codes in `cheats\`. Every cheat in them is on from the start. Codes made for Ryujinx or a
-modded Switch work as they are, as long as they are for version 1.4.0. A file can hold any number of cheats, each
-starting with its name in square brackets:
-
-```
-[Skill points x2]
-04000000 000DFAB4 E1A00080
-```
-
-- To turn off a file without deleting it, start its name with `_`.
-- Cheats that change the game's code also work: the port runs each changed function in an interpreter. That
-  function runs slower, which only matters for functions the game calls very often.
-- `log.txt` lists the cheats it loaded, and any it couldn't read.
-- `extras\cheats\` in the source has two cheats that double the skill points from armor, weapon and talisman
-  decorations, and talismans (with Double Talisman, talisman points go x4). `Skill points x2` doubles negative
-  points too; `Skill points x2 (positive only)` leaves them as they are. Use only one of the two.
-- `Valor Sheathe original damage reduction` sets the damage you take in a Valor Sheathe evade back to the game's
-  own values (70% less for Blademasters, 85% for Gunners), for mods that change it, such as GU Rebalanced (50% / 65%).
-  The rest of the mod stays as it is. To pick other values, see `docs/research/valor-sheathe.md`.
+- The port includes resolution settings and a connection fix.
 
 ## Building from source
 
@@ -232,7 +192,7 @@ A release is the contents of `build\` without the game files:
 - Include `mhgurecomp.exe`, `mhgugame.dll` and all other `.dll` files.
 - Leave out `data\`.
 
-The exe creates the `mods` and `cheats` folders and the ini on first start. Players then add their own `data\` as
+The exe creates the `mods` folder and the ini on first start. Players then add their own `data\` as
 described above.
 
 ### Linux
@@ -306,7 +266,7 @@ first touch of each guest page stops with `EXC_BAD_ACCESS`; let the runtime's ha
 | `tools/` | the recompiler: `lifter.py` (ARM to C), `neon.py` (NEON / VFP), `gen.py` (whole modules), `nso.py`, test and research tools |
 | `runtime/` | the host side: CPU state, kernel and threads, Switch services (`services/`, `hle/`), networking (`net/`), the NVN graphics API on Vulkan (`nvn/`), settings, input, mods |
 | `docs/` | `STATUS.md`: progress, design notes, reverse-engineering findings, debug options |
-| `extras/` | `cheats/`: cheat files players can copy into their `cheats` folder |
+| `extras/` | `cheats/` contains historical cheat-code examples |
 
 ## License
 

@@ -20,13 +20,5 @@ void mods_make_dir(void);  // creates an empty mods/ (standalone: shows players 
 int mods_romfs_layers(const char **out, int max);  // host folders to layer over the RomFS, in order
 void mods_patch_module(struct Module *m, const uint8_t build_id[32]);  // exefs patches for a loaded module
 void forge_init(void);  // Forge plugins from the mods' RomFS (runtime/forge.c): before the game starts
-void hpscale_init(void);  // large monster HP by the number of hunters (runtime/hle/hpscale.c)
-void villagehub_init(void);  // Village quests at the Hub / Pub counter (runtime/hle/villagehub.c)
 void movelog_init(void);  // (debug) MHGU_LOG_MOVES: the player's command table changes (runtime/hle/movelog.c)
 void quickhunt_init(void);  // (debug) MHGU_QUICKHUNT: start-up straight into a quest (runtime/hle/quickhunt.c)
-
-// Cheat codes (Atmosphere's format) from the .txt files in cheats/, beside mods/ (runtime/cheats.c)
-const char *cheats_dir(void);
-void cheats_make_dir(void);  // creates an empty cheats/ (standalone: shows players where cheats go)
-void cheats_init(void);      // loads them and runs them once: before the game starts
-void cheats_frame(void);     // runs them for a frame the game presented (the window loop, each pass)
