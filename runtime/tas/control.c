@@ -15,6 +15,7 @@ static TasControlCommand pending;
 static uint64_t step_frames, target;
 static InputPacket live_input, requested_input;
 static uint64_t run_start_tick, run_start_ns;
+static uint64_t current_checkpoint, checkpoint_limit;
 
 void tas_control_enable(void) { enabled = true; }
 bool tas_control_enabled(void) { return enabled; }
@@ -49,6 +50,15 @@ bool tas_control_request(TasControlCommand command, uint64_t frames) {
     return accepted;
 }
 
+TasControlStatus tas_control_status(void) {
+    static const char *const names[] = {"starting", "paused", "running", "stepping", "finished"};
+    pthread_mutex_lock(&lock);
+    TasControlStatus result = {names[mode], current_checkpoint, checkpoint_limit,
+                               pending != TAS_CONTROL_NONE, live_input};
+    pthread_mutex_unlock(&lock);
+    return result;
+}
+
 static void pause_at(uint64_t checkpoint, uint64_t tick) {
     mode = PAUSED;
     LOG("[tas] paused at checkpoint %" PRIu64 " tick %" PRIu64 "\n", checkpoint, tick);
@@ -81,6 +91,8 @@ void tas_control_pace(uint64_t tick) {
 
 bool tas_control_advance(uint64_t checkpoint, uint64_t tick, uint64_t limit, InputPacket *input) {
     pthread_mutex_lock(&lock);
+    current_checkpoint = checkpoint;
+    checkpoint_limit = limit;
     if (mode == STARTING || (mode == STEPPING && checkpoint == target) || (mode != PAUSED && checkpoint == limit))
         pause_at(checkpoint, tick);
 

@@ -343,6 +343,44 @@ Close the window to finalize the movie after at least one frame interval. To rep
 and the same TAS settings. Each movie packet contains the buttons and stick positions applied
 for one frame interval, including intervals advanced with **N**.
 
+#### macOS TAS Studio
+
+Build the game normally, then launch the SwiftUI frontend from the repository root with
+Xcode's Swift toolchain. TAS Studio requires macOS 13 or newer.
+
+```bash
+swift run --package-path frontend/TASStudio TASStudio "$PWD/build/mhgurecomp"
+```
+
+Omit the executable path to choose a build in the app. Keep `MHGU_SAVE_DIR` set to a
+working copy of the starting save when launching a TAS session. The game runs in its own
+process. The studio shows its preview, on-screen controller, and the read-only checkpoint
+inspector. Click or drag in either stick pad to set its position. Enter a raw value
+from -32767 to 32767 in an X or Y field and press Return for precise adjustment.
+Use the toolbar to pause, resume, or step a specified number of frames. **P**
+toggles pause and **N** advances one frame. While paused, **Export Movie** saves the inputs
+applied since launch as an `MHGUTAS1` movie.
+
+The [frontend protocol](docs/TAS-FRONTEND-PROTOCOL.md) carries controller commands,
+checkpoint values, preview frames, and input movies over a loopback connection.
+Run `swift test --package-path frontend/TASStudio` for the wire tests. On a logged-in
+Mac, run the full suite with your game build, the v1.4.0 game dump, and the archived
+qualification save. This example uses the dump from the sibling `MHGURecomp` checkout.
+
+```bash
+MHGU_GAME_DIR="$PWD/../MHGURecomp/build/data" \
+MHGU_STUDIO_TEST_GAME="$PWD/build/mhgurecomp" \
+MHGU_STUDIO_TEST_SAVE="$PWD/run/tas-native-qualification/initial-save" \
+MHGU_STUDIO_TEST_RENDERER=1 \
+swift test --package-path frontend/TASStudio
+```
+
+Use the directory containing `exefs` and `romfs` for `MHGU_GAME_DIR`. If your checkout
+lacks the archive, set `MHGU_STUDIO_TEST_SAVE` to your saved game's root directory,
+the one containing `save_0`. The tests copy that directory before launching the game.
+The macOS acceptance test opens the SwiftUI window, receives a game preview, steps
+the game, exports an input movie, and resumes and pauses the same session.
+
 ## Repository layout
 
 | Folder | What's in it |

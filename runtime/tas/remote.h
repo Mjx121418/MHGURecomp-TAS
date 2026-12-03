@@ -1,0 +1,12 @@
+#pragma once
+
+#include <stdbool.h>
+#include <stdint.h>
+
+// Disabled unless the game is started by a frontend.
+void tas_remote_start(void);
+bool tas_remote_enabled(void);
+void tas_remote_checkpoint(uint64_t index, uint64_t tick);
+bool tas_remote_frame_due(void);
+void tas_remote_publish_frame(uint64_t number, uint32_t width, uint32_t height,
+                              bool bgra, bool flip_y, const void *pixels);

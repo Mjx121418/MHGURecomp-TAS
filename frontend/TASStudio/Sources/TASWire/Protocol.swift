@@ -1,0 +1,117 @@
+import Foundation
+
+// Wire version 1. See docs/TAS-FRONTEND-PROTOCOL.md.
+public struct ControllerInput: Equatable, Sendable {
+    public var buttons: UInt16
+    public var sticks: [Int16]
+
+    public init(buttons: UInt16 = 0, sticks: [Int16] = [0, 0, 0, 0]) {
+        self.buttons = buttons
+        self.sticks = sticks
+    }
+
+    func encode() throws -> Data {
+        guard sticks.count == 4, sticks.allSatisfy({ $0 != .min }) else {
+            throw ProtocolError.invalidMessage("Expected four stick values in -32767...32767.")
+        }
+        var payload = Data()
+        payload.appendBigEndian(buttons)
+        for axis in sticks { payload.appendBigEndian(axis) }
+        return payload
+    }
+}
+
+public struct SessionState: Decodable, Sendable {
+    public enum Mode: String, Decodable, Sendable {
+        case starting, paused, running, stepping, finished
+    }
+
+    public let mode: Mode
+    public let checkpoint, limit: UInt64
+    public let pending, live, canExport: Bool
+    public let buttons: UInt16
+    public let sticks: [Int16]
+    public let inspection: CheckpointState?
+
+    public var canAdvance: Bool {
+        mode == .paused && !pending && (limit == 0 || checkpoint < limit)
+    }
+}
+
+public struct CheckpointState: Decodable, Sendable {
+    public let index, tick: UInt64
+    public let town, questNumber, questPhase, questStage: UInt32?
+    public let timerBits, gameRng, globalRng: [UInt32]?
+    public let players, enemies: [Entity?]?
+
+    enum CodingKeys: String, CodingKey {
+        case index, tick, town, players, enemies
+        case questNumber = "quest_number", questPhase = "quest_phase", questStage = "quest_stage"
+        case timerBits = "timer_bits", gameRng = "game_rng", globalRng = "global_rng"
+    }
+
+    public struct Entity: Decodable, Sendable {
+        public let readable: Bool
+        public let positionBits: [UInt32]?
+        public let zone, action, actionNo, hpBits: UInt32?
+
+        enum CodingKeys: String, CodingKey {
+            case readable, zone, action
+            case positionBits = "position_bits", actionNo = "action_no", hpBits = "hp_bits"
+        }
+    }
+}
+
+public struct PreviewFrame: Sendable {
+    public let number: UInt64
+    public let width, height: Int
+    public let bgra: Bool
+    public let pixels: Data
+
+    init(payload: Data) throws {
+        let headerSize = 17
+        guard payload.count >= headerSize else { throw ProtocolError.invalidMessage("Truncated preview frame.") }
+        let width = Int(payload.bigEndian(UInt32.self, at: 8))
+        let height = Int(payload.bigEndian(UInt32.self, at: 12))
+        let pixelBytes = payload.count - headerSize
+        let order = payload[payload.startIndex + 16]
+        guard width > 0, height > 0, order <= 1, width <= pixelBytes / 4 / height,
+              width * height * 4 == pixelBytes else {
+            throw ProtocolError.invalidMessage("Invalid preview dimensions or pixel order.")
+        }
+        self.number = payload.bigEndian(UInt64.self, at: 0)
+        self.width = width
+        self.height = height
+        self.bgra = order == 1
+        self.pixels = payload.dropFirst(headerSize)
+    }
+}
+
+public enum ProtocolError: LocalizedError {
+    case invalidMessage(String)
+    case rejected(String)
+    case disconnected
+    case timeout
+    case system(String, Int32)
+
+    public var errorDescription: String? {
+        switch self {
+        case let .invalidMessage(message), let .rejected(message): return message
+        case .disconnected: return "The game closed the connection."
+        case .timeout: return "The game did not connect in time."
+        case let .system(operation, code):
+            return "\(operation): \(NSError(domain: NSPOSIXErrorDomain, code: Int(code)).localizedDescription)"
+        }
+    }
+}
+
+extension Data {
+    mutating func appendBigEndian<T: FixedWidthInteger>(_ value: T) {
+        var bytes = value.bigEndian
+        Swift.withUnsafeBytes(of: &bytes) { append(contentsOf: $0) }
+    }
+
+    func bigEndian<T: FixedWidthInteger>(_ type: T.Type, at offset: Int) -> T {
+        withUnsafeBytes { T(bigEndian: $0.loadUnaligned(fromByteOffset: offset, as: type)) }
+    }
+}

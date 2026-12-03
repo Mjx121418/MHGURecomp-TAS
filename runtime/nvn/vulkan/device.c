@@ -15,6 +15,7 @@
 #include <unistd.h>
 
 #include "../../overlay.h"
+#include "../../tas/remote.h"
 #include "vk.h"
 
 VkG g_vk;
@@ -48,12 +49,14 @@ static VKAPI_ATTR VkBool32 VKAPI_CALL debug_cb(VkDebugUtilsMessageSeverityFlagBi
 }
 
 static void create_instance(void) {
-    Uint32 n_sdl = 0;
-    const char *const *sdl_ext = SDL_Vulkan_GetInstanceExtensions(&n_sdl);
-    if (!sdl_ext) FATAL("SDL_Vulkan_GetInstanceExtensions: %s (is the window a Vulkan window?)\n", SDL_GetError());
     const char *ext[16];
     uint32_t n_ext = 0;
-    for (Uint32 i = 0; i < n_sdl && n_ext < 13; i++) ext[n_ext++] = sdl_ext[i];
+    if (!tas_remote_enabled()) {
+        Uint32 n_sdl = 0;
+        const char *const *sdl_ext = SDL_Vulkan_GetInstanceExtensions(&n_sdl);
+        if (!sdl_ext) FATAL("SDL_Vulkan_GetInstanceExtensions: %s\n", SDL_GetError());
+        for (uint32_t i = 0; i < n_sdl && n_ext < 13; i++) ext[n_ext++] = sdl_ext[i];
+    }
 #ifdef __APPLE__
     // MoltenVK is a "portability" driver: the loader lists it only for an instance that asks for those.
     ext[n_ext++] = VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME;
@@ -123,8 +126,8 @@ static void pick_device(void) {
     vkGetPhysicalDeviceQueueFamilyProperties(g_vk.phys, &nq, qp);
     g_vk.qfam = UINT32_MAX;
     for (uint32_t i = 0; i < nq; i++) {
-        VkBool32 present = VK_FALSE;
-        vkGetPhysicalDeviceSurfaceSupportKHR(g_vk.phys, i, g_vk.surface, &present);
+        VkBool32 present = VK_TRUE;
+        if (g_vk.surface) vkGetPhysicalDeviceSurfaceSupportKHR(g_vk.phys, i, g_vk.surface, &present);
         if ((qp[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) && (qp[i].queueFlags & VK_QUEUE_COMPUTE_BIT) && present) { g_vk.qfam = i; break; }
     }
     free(qp);
@@ -139,7 +142,7 @@ static void create_device(void) {
     vkEnumerateDeviceExtensionProperties(g_vk.phys, NULL, &ne, ep);
     const char *ext[8];
     uint32_t n_ext = 0;
-    ext[n_ext++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
+    if (g_vk.surface) ext[n_ext++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
     g_vk.custom_border = has_ext(ep, ne, VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME);
     if (g_vk.custom_border) ext[n_ext++] = VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME;
     g_vk.divisor = has_ext(ep, ne, VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME);
@@ -512,12 +515,36 @@ static bool shot_frame(uint64_t f) {
     return false;
 }
 
+uint32_t nvn_window_origin(void);
+
+static void present_to_frontend(TexBackend *b) {
+    bool bgra = b->format == VK_FORMAT_B8G8R8A8_UNORM || b->format == VK_FORMAT_B8G8R8A8_SRGB;
+    bool rgba = b->format == VK_FORMAT_R8G8B8A8_UNORM || b->format == VK_FORMAT_R8G8B8A8_SRGB;
+    if (!(bgra || rgba) || !tas_remote_frame_due()) {
+        vk_submit_extra(VK_NULL_HANDLE, VK_NULL_HANDLE);
+        return;
+    }
+
+    // Wait for the transfer before reusing the shared readback buffer.
+    VkCommandBuffer cb = vk_cmd();
+    vk_full_barrier(cb);
+    uint64_t size = (uint64_t)b->width * b->height * 4;
+    VkSpan out = vk_readback(size);
+    VkBufferImageCopy copy = {.bufferOffset = out.off,
+                              .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                              .imageExtent = {b->width, b->height, 1}};
+    vkCmdCopyImageToBuffer(cb, b->image, VK_IMAGE_LAYOUT_GENERAL, out.buf, 1, &copy);
+    if (vk_finish_readback(out, size))
+        tas_remote_publish_frame(g_frames + 1, b->width, b->height, bgra, nvn_window_origin() == 0, out.ptr);
+}
+
 void backend_present(NvnTexture *t) {
     vk_lock();
     TexBackend *b = vk_tex(t, true);
     b->presented = true;
     vk_end_pass();
-    if (frame_begin()) {
+    if (tas_remote_enabled()) present_to_frontend(b);
+    else if (frame_begin()) {
         // the game's image, as large as fits with its aspect ratio, centred
         double ww = g_vk.sc_extent.width, wh = g_vk.sc_extent.height, s = fmin(ww / t->width, wh / t->height);
         double vw = t->width * s, vh = t->height * s;
@@ -627,19 +654,21 @@ void backend_init(void) {
     static bool done;
     if (done) return;
     done = true;
-    if (!ui_window()) FATAL("no window\n");
     create_instance();
+    if (!tas_remote_enabled()) {
+        if (!ui_window()) FATAL("no window\n");
 #ifdef __APPLE__
-    if (!SDL_RunOnMainThread(create_surface, NULL, true)) FATAL("SDL_RunOnMainThread: %s\n", SDL_GetError());
+        if (!SDL_RunOnMainThread(create_surface, NULL, true)) FATAL("SDL_RunOnMainThread: %s\n", SDL_GetError());
 #else
-    create_surface(NULL);
+        create_surface(NULL);
 #endif
-    if (!surface_ok) FATAL("SDL_Vulkan_CreateSurface: %s\n", SDL_GetError());
+        if (!surface_ok) FATAL("SDL_Vulkan_CreateSurface: %s\n", SDL_GetError());
+    }
     pick_device();
     create_device();
     vk_exec_init();
     vk_shaders_init();
-    create_swapchain();
+    if (g_vk.surface) create_swapchain();
     atexit(exit_handler);
     backend_ready = true;
 }

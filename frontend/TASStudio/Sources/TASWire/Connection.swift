@@ -1,0 +1,220 @@
+import Foundation
+#if canImport(Darwin)
+import Darwin
+#else
+import Glibc
+#endif
+
+private enum Command: UInt8 {
+    case state = 1, frame, pause, resume, step, input, export, stop
+}
+
+private enum Reply: UInt8 {
+    case ok = 0x80, error, state, frame, movie
+}
+
+/// A connected version 1 peer. Calls run serially on the frontend's I/O queue.
+public final class TASConnection {
+    fileprivate static let greeting = Data("MHGUTAS1-UI".utf8)
+    private static let maxReply = 64 << 20
+    private let descriptor: Int32
+
+    fileprivate init(descriptor: Int32) {
+        self.descriptor = descriptor
+    }
+
+    deinit { close(descriptor) }
+
+    private func read(_ count: Int) throws -> Data {
+        var result = Data(count: count)
+        try result.withUnsafeMutableBytes { buffer in
+            var offset = 0
+            while offset < count {
+                let n = recv(descriptor, buffer.baseAddress!.advanced(by: offset), count - offset, 0)
+                if n == 0 { throw ProtocolError.disconnected }
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    throw ProtocolError.system("Reading from the game", errno)
+                }
+                offset += n
+            }
+        }
+        return result
+    }
+
+    private func write(_ data: Data) throws {
+        #if canImport(Darwin)
+        let flags: Int32 = 0
+        #else
+        let flags = Int32(MSG_NOSIGNAL)
+        #endif
+        try data.withUnsafeBytes { buffer in
+            var offset = 0
+            while offset < buffer.count {
+                let n = send(descriptor, buffer.baseAddress!.advanced(by: offset), buffer.count - offset, flags)
+                if n == 0 { throw ProtocolError.disconnected }
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    throw ProtocolError.system("Writing to the game", errno)
+                }
+                offset += n
+            }
+        }
+    }
+
+    fileprivate func identify(token: String) throws {
+        let expected = Self.greeting + Data(token.utf8)
+        guard try read(expected.count) == expected else {
+            throw ProtocolError.invalidMessage("Game protocol version or session token did not match.")
+        }
+    }
+
+    private func exchange(_ command: Command, _ payload: Data = Data()) throws -> (Reply, Data) {
+        var request = Data([command.rawValue])
+        request.appendBigEndian(UInt32(payload.count))
+        request.append(payload)
+        try write(request)
+
+        let header = try read(5)
+        let size = Int(header.bigEndian(UInt32.self, at: 1))
+        guard let kind = Reply(rawValue: header[0]), size <= Self.maxReply else {
+            throw ProtocolError.invalidMessage("Invalid game reply.")
+        }
+        let content = try read(size)
+        if kind == .error {
+            throw ProtocolError.rejected(String(decoding: content, as: UTF8.self))
+        }
+        return (kind, content)
+    }
+
+    private func expectOK(_ command: Command, _ payload: Data = Data()) throws {
+        let (kind, body) = try exchange(command, payload)
+        guard kind == .ok, body.isEmpty else {
+            throw ProtocolError.invalidMessage("Expected a command acknowledgement.")
+        }
+    }
+
+    public func state() throws -> SessionState {
+        let (kind, body) = try exchange(.state)
+        guard kind == .state else { throw ProtocolError.invalidMessage("Expected session state.") }
+        return try JSONDecoder().decode(SessionState.self, from: body)
+    }
+
+    public func frame(after number: UInt64) throws -> PreviewFrame? {
+        var payload = Data()
+        payload.appendBigEndian(number)
+        let (kind, body) = try exchange(.frame, payload)
+        if kind == .ok, body.isEmpty { return nil }
+        guard kind == .frame else { throw ProtocolError.invalidMessage("Expected a preview frame.") }
+        return try PreviewFrame(payload: body)
+    }
+
+    public func pause() throws { try expectOK(.pause) }
+    public func resume() throws { try expectOK(.resume) }
+    public func stop() throws { try expectOK(.stop) }
+
+    public func step(_ frames: UInt32) throws {
+        var payload = Data()
+        payload.appendBigEndian(frames)
+        try expectOK(.step, payload)
+    }
+
+    public func setInput(_ input: ControllerInput) throws {
+        try expectOK(.input, input.encode())
+    }
+
+    public func exportMovie() throws -> Data {
+        let (kind, body) = try exchange(.export)
+        guard kind == .movie, body.count >= 16, body.prefix(8) == Data("MHGUTAS1".utf8) else {
+            throw ProtocolError.invalidMessage("Expected an MHGUTAS1 movie.")
+        }
+        let count = Int(UInt32(littleEndian: body.withUnsafeBytes {
+            $0.loadUnaligned(fromByteOffset: 8, as: UInt32.self)
+        }))
+        guard count > 0, body.count == 16 + count * 24 else {
+            throw ProtocolError.invalidMessage("Invalid movie interval count.")
+        }
+        return body
+    }
+}
+
+/// Binds only to loopback. The game or a trusted VM transport connects to this listener.
+public final class TASListener {
+    private let descriptor: Int32
+    public let port: UInt16
+
+    public init() throws {
+        #if canImport(Darwin)
+        let stream = SOCK_STREAM
+        #else
+        let stream = Int32(SOCK_STREAM.rawValue)
+        #endif
+        let fd = socket(AF_INET, stream, 0)
+        guard fd >= 0 else { throw ProtocolError.system("Opening the TAS listener", errno) }
+        do {
+            var address = sockaddr_in()
+            address.sin_family = sa_family_t(AF_INET)
+            #if canImport(Darwin)
+            address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            #endif
+            _ = inet_pton(AF_INET, "127.0.0.1", &address.sin_addr)
+            var size = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let bound = withUnsafePointer(to: &address) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, size) }
+            }
+            guard bound == 0, listen(fd, 2) == 0 else {
+                throw ProtocolError.system("Binding the TAS listener", errno)
+            }
+            let named = withUnsafeMutablePointer(to: &address) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &size) }
+            }
+            guard named == 0 else { throw ProtocolError.system("Reading the TAS listener address", errno) }
+            descriptor = fd
+            port = UInt16(bigEndian: address.sin_port)
+        } catch {
+            close(fd)
+            throw error
+        }
+    }
+
+    deinit { close(descriptor) }
+
+    public func accept(token: String, whileRunning: () -> Bool = { true }) throws -> TASConnection {
+        guard token.utf8.count == 32 else { throw ProtocolError.invalidMessage("Expected a 32-byte session token.") }
+        let until = DispatchTime.now() + .seconds(15)
+        while DispatchTime.now() < until {
+            guard whileRunning() else { throw ProtocolError.disconnected }
+            var watch = pollfd(fd: descriptor, events: Int16(POLLIN), revents: 0)
+            let ready = poll(&watch, 1, 100)
+            if ready == 0 || (ready < 0 && errno == EINTR) { continue }
+            guard ready > 0 else { throw ProtocolError.system("Waiting for the game connection", errno) }
+            #if canImport(Darwin)
+            let fd = Darwin.accept(descriptor, nil, nil)
+            #else
+            let fd = Glibc.accept(descriptor, nil, nil)
+            #endif
+            if fd < 0 && errno == EINTR { continue }
+            guard fd >= 0 else { throw ProtocolError.system("Accepting the game connection", errno) }
+            var timeout = timeval(tv_sec: 4, tv_usec: 0)
+            let size = socklen_t(MemoryLayout<timeval>.size)
+            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, size)
+            setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, size)
+            var one: Int32 = 1
+            let optionSize = socklen_t(MemoryLayout<Int32>.size)
+            setsockopt(fd, Int32(IPPROTO_TCP), TCP_NODELAY, &one, optionSize)
+            #if canImport(Darwin)
+            setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, optionSize)
+            #endif
+
+            let connection = TASConnection(descriptor: fd)
+            do {
+                try connection.identify(token: token)
+                return connection
+            } catch {
+                // An unrelated client can reach loopback, but cannot control this session.
+                continue
+            }
+        }
+        throw ProtocolError.timeout
+    }
+}

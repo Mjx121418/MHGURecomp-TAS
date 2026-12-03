@@ -9,6 +9,7 @@
 #include "control.h"
 #include "input.h"
 #include "kernel.h"
+#include "remote.h"
 #include "trace.h"
 
 static struct {
@@ -106,6 +107,7 @@ static void *run_probe(void *unused) {
         checkpoint++;
         LOG("[tas] checkpoint %" PRIu64 " tick %" PRIu64 "\n", checkpoint, tick);
         if (trace_path) tas_trace_checkpoint(checkpoint, tick);
+        tas_remote_checkpoint(checkpoint, tick);
         if (interactive) {
             InputPacket input;
             if (!tas_control_advance(checkpoint, tick, limit, live ? &input : NULL)) break;

@@ -41,75 +41,80 @@ static uint32_t pointer(uint32_t base, uint32_t offset) {
     return ptr;
 }
 
-static void words(uint32_t base, uint32_t offset, unsigned count) {
+static void words(FILE *out, uint32_t base, uint32_t offset, unsigned count) {
     uint32_t values[4];
     if (!read_guest(base, offset, values, count * sizeof *values)) {
-        fputs("null", trace);
+        fputs("null", out);
         return;
     }
-    fputc('[', trace);
-    for (unsigned i = 0; i < count; i++) fprintf(trace, "%s%" PRIu32, i ? "," : "", values[i]);
-    fputc(']', trace);
+    fputc('[', out);
+    for (unsigned i = 0; i < count; i++) fprintf(out, "%s%" PRIu32, i ? "," : "", values[i]);
+    fputc(']', out);
 }
 
-static void field(const char *name, uint32_t base, uint32_t offset, uint32_t size) {
+static void field(FILE *out, const char *name, uint32_t base, uint32_t offset, uint32_t size) {
     uint32_t value = 0;
-    fprintf(trace, ",\"%s\":", name);
-    if (read_guest(base, offset, &value, size)) fprintf(trace, "%" PRIu32, value);
-    else fputs("null", trace);
+    fprintf(out, ",\"%s\":", name);
+    if (read_guest(base, offset, &value, size)) fprintf(out, "%" PRIu32, value);
+    else fputs("null", out);
 }
 
-static void entity(uint32_t addr, bool enemy) {
-    if (!addr) { fputs("null", trace); return; }
+static void entity(FILE *out, uint32_t addr, bool enemy) {
+    if (!addr) { fputs("null", out); return; }
     uint32_t vtable = pointer(addr, 0);
     bool readable = !(addr & 3) && vtable >= 0x200000 && vtable < 0x2400000;
-    fprintf(trace, "{\"address\":%" PRIu32 ",\"readable\":%s", addr, readable ? "true" : "false");
+    fprintf(out, "{\"address\":%" PRIu32 ",\"readable\":%s", addr, readable ? "true" : "false");
     if (readable) {
         uint32_t info = enemy ? pointer(addr, 0x1428) : addr;
-        fprintf(trace, ",\"vtable\":%" PRIu32 ",\"position_bits\":", vtable);
-        words(info, 0x40, 3);
-        field("zone", addr, 0x1054, 1);
-        field("action", addr, enemy ? 0x73e0 : 0x2506, enemy ? 4 : 2);
-        if (enemy) field("hp_bits", info, 0x370, 4);
-        else field("action_no", addr, 0x250a, 2);
+        fprintf(out, ",\"vtable\":%" PRIu32 ",\"position_bits\":", vtable);
+        words(out, info, 0x40, 3);
+        field(out, "zone", addr, 0x1054, 1);
+        field(out, "action", addr, enemy ? 0x73e0 : 0x2506, enemy ? 4 : 2);
+        if (enemy) field(out, "hp_bits", info, 0x370, 4);
+        else field(out, "action_no", addr, 0x250a, 2);
     }
-    fputc('}', trace);
+    fputc('}', out);
 }
 
-static void entities(uint32_t manager, unsigned count, bool enemy) {
+static void entities(FILE *out, uint32_t manager, unsigned count, bool enemy) {
     uint32_t slots[10];
     if (!read_guest(manager, 0x1c, slots, count * sizeof *slots)) {
-        fputs("null", trace);
+        fputs("null", out);
         return;
     }
-    fputc('[', trace);
+    fputc('[', out);
     for (unsigned i = 0; i < count; i++) {
-        if (i) fputc(',', trace);
-        entity(slots[i], enemy);
+        if (i) fputc(',', out);
+        entity(out, slots[i], enemy);
     }
-    fputc(']', trace);
+    fputc(']', out);
+}
+
+void tas_write_checkpoint(FILE *out, uint64_t index, uint64_t tick) {
+    uint32_t control = pointer(GAME_CONTROL, 0), quest = pointer(QUEST_MANAGER, 0);
+    uint32_t system = pointer(ENGINE_SYSTEM, 0);
+    fprintf(out, "{\"kind\":\"checkpoint\",\"index\":%" PRIu64 ",\"tick\":%" PRIu64, index, tick);
+    field(out, "town", control, 0x4c, 1);
+    field(out, "quest_number", quest, 0xe0, 4);
+    field(out, "quest_phase", quest, 0x50, 1);
+    field(out, "quest_stage", pointer(quest, 0xa4), 0x10, 1);
+    field(out, "step_bits", system, 0x68, 4);
+    fputs(",\"timer_bits\":", out);
+    words(out, system, 0x20, 2);
+    fputs(",\"game_rng\":", out);
+    words(out, control, 0x20, 4);
+    fputs(",\"global_rng\":", out);
+    words(out, GLOBAL_RNG, 0, 4);
+    fputs(",\"players\":", out);
+    entities(out, pointer(PLAYER_MANAGER, 0), 4, false);
+    fputs(",\"enemies\":", out);
+    entities(out, pointer(ENEMY_MANAGER, 0), 10, true);
+    fputs("}\n", out);
 }
 
 void tas_trace_checkpoint(uint64_t index, uint64_t tick) {
-    uint32_t control = pointer(GAME_CONTROL, 0), quest = pointer(QUEST_MANAGER, 0);
-    uint32_t system = pointer(ENGINE_SYSTEM, 0);
-    fprintf(trace, "{\"kind\":\"checkpoint\",\"index\":%" PRIu64 ",\"tick\":%" PRIu64, index, tick);
-    field("town", control, 0x4c, 1);
-    field("quest_number", quest, 0xe0, 4);
-    field("quest_phase", quest, 0x50, 1);
-    field("quest_stage", pointer(quest, 0xa4), 0x10, 1);
-    field("step_bits", system, 0x68, 4);
-    fputs(",\"timer_bits\":", trace);
-    words(system, 0x20, 2);
-    fputs(",\"game_rng\":", trace);
-    words(control, 0x20, 4);
-    fputs(",\"global_rng\":", trace);
-    words(GLOBAL_RNG, 0, 4);
-    fputs(",\"players\":", trace);
-    entities(pointer(PLAYER_MANAGER, 0), 4, false);
-    fputs(",\"enemies\":", trace);
-    entities(pointer(ENEMY_MANAGER, 0), 10, true);
-    if (fputs("}\n", trace) == EOF || ferror(trace)) FATAL("TAS trace: write failed\n");
+    tas_write_checkpoint(trace, index, tick);
+    if (ferror(trace)) FATAL("TAS trace: write failed\n");
 }
 
 void tas_trace_close(uint64_t checkpoints) {

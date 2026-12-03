@@ -8,6 +8,13 @@ typedef enum {
     TAS_CONTROL_NONE, TAS_CONTROL_TOGGLE, TAS_CONTROL_PAUSE, TAS_CONTROL_RESUME, TAS_CONTROL_STEP, TAS_CONTROL_STOP
 } TasControlCommand;
 
+typedef struct {
+    const char *mode;
+    uint64_t checkpoint, limit;
+    bool pending;
+    InputPacket input;
+} TasControlStatus;
+
 // Enable on the main thread before creating the TAS controller.
 void tas_control_enable(void);
 bool tas_control_enabled(void);
@@ -15,6 +22,7 @@ bool tas_control_enabled(void);
 void tas_control_set_input(InputPacket input);
 // Queue a host request without waiting for guest execution. Frames applies to STEP only.
 bool tas_control_request(TasControlCommand command, uint64_t frames);
+TasControlStatus tas_control_status(void);
 // Controller only, with the guest parked at an event or checkpoint.
 void tas_control_pace(uint64_t tick);
 // Wait at a parked frame boundary. On advance, write the next live packet if requested.

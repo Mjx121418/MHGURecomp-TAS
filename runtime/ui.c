@@ -10,6 +10,7 @@
 #include "rt.h"
 #include "tas/boot.h"
 #include "tas/control.h"
+#include "tas/remote.h"
 
 void backend_quit(void);  // (runtime/nvn: vulkan/device.c, backend_null.c)
 
@@ -87,6 +88,11 @@ static void set_fullscreen(bool on) {
 }
 
 void ui_init(void) {
+    if (tas_remote_enabled()) {
+        if (!SDL_Init(SDL_INIT_EVENTS)) FATAL("SDL_Init: %s\n", SDL_GetError());
+        config_load();
+        return;
+    }
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) FATAL("SDL_Init: %s\n", SDL_GetError());
     config_load();
     win_w = g_config.width, win_h = g_config.height;
@@ -117,8 +123,8 @@ static TasControlCommand tas_key(const SDL_Event *e) {
 }
 
 int ui_run(bool host_input) {
-    bool interactive = tas_control_enabled();
-    bool live = tas_boot_live_input();
+    bool interactive = tas_control_enabled() && !tas_remote_enabled();
+    bool live = tas_boot_live_input() && !tas_remote_enabled();
     for (;;) {
         SDL_Event e;
         if (SDL_WaitEventTimeout(&e, 4)) {

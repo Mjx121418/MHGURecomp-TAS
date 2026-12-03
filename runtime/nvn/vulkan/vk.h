@@ -89,6 +89,7 @@ typedef struct { VkBuffer buf; uint64_t off; void *ptr; } VkSpan;
 VkSpan vk_transient(uint64_t size, uint64_t align);
 VkSpan vk_transient_copy(const void *data, uint64_t size, uint64_t align);
 VkSpan vk_readback(uint64_t size);  // host-cached GPU -> CPU staging (read right after the copy completes)
+bool vk_finish_readback(VkSpan span, uint64_t size);  // submit a pending GPU copy and make it visible to the CPU
 VkDescriptorSet vk_alloc_set(VkDescriptorSetLayout layout);
 
 // Render passes / framebuffers (exec.c): all attachments LOAD / STORE in GENERAL layout.

@@ -11,6 +11,7 @@
 #include "tas/boot.h"
 #include "tas/kernel.h"
 #include "tas/pacer.h"
+#include "tas/remote.h"
 
 const char *g_game_dir = "game";  // folder holding exefs/ and romfs/ (the player's own dump)
 
@@ -123,6 +124,7 @@ int main(int argc, char **argv) {
     { void fnprof_init(void); fnprof_init(); }
     crash_handler_install();
     bool controlled = tas_boot_configure();
+    tas_remote_start();
     ui_init();
     if (controlled) tas_boot_start(boot, g_game_dir);
     else boot(g_game_dir);

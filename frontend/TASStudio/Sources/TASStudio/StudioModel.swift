@@ -1,0 +1,263 @@
+import AppKit
+import GameController
+import SwiftUI
+import TASRuntime
+import TASWire
+
+enum PadButton: Int, CaseIterable, Identifiable {
+    case a, b, x, y, lStick, rStick, l, r, zl, zr, plus, minus, left, up, right, down
+
+    var id: Int { rawValue }
+    var bit: UInt16 { 1 << rawValue }
+    var label: String {
+        ["A", "B", "X", "Y", "L Stick", "R Stick", "L", "R", "ZL", "ZR", "+", "−",
+         "←", "↑", "→", "↓"][rawValue]
+    }
+}
+
+@MainActor
+final class StudioModel: ObservableObject {
+    static let stickLimit = Int(Int16.max)
+
+    @Published private(set) var session: SessionState?
+    @Published private(set) var preview: CGImage?
+    @Published private(set) var previewNumber: UInt64 = 0
+    @Published private(set) var active = false
+    @Published private(set) var input = ControllerInput()
+    @Published private(set) var latchedButtons: UInt16 = 0
+    @Published private(set) var stickValues = [0, 0, 0, 0]
+    @Published var message: String?
+    @Published var hasError = false
+    @Published var frameCount: UInt32 = 1
+
+    private let driver = LocalSession()
+    private var keys = Set<UInt16>()
+    private var lastSent = ControllerInput()
+    private var pad = ControllerInput()
+    private var openedInitial = false
+
+    func openInitialPath() {
+        guard !openedInitial else { return }
+        openedInitial = true
+        if let path = CommandLine.arguments.dropFirst().first(where: { !$0.hasPrefix("-") }) {
+            launch(URL(fileURLWithPath: path))
+        }
+    }
+
+    func pickExecutable() {
+        let picker = NSOpenPanel()
+        picker.title = "Choose the MHGURecomp executable"
+        picker.prompt = "Launch"
+        picker.canChooseDirectories = false
+        picker.treatsFilePackagesAsDirectories = true
+        if picker.runModal() == .OK, let url = picker.url { launch(url) }
+    }
+
+    func launch(_ executable: URL, environment: [String: String] = ProcessInfo.processInfo.environment) {
+        guard !active else { return }
+        guard FileManager.default.isExecutableFile(atPath: executable.path) else {
+            message = "Choose an executable MHGURecomp build."
+            hasError = true
+            return
+        }
+        session = nil
+        preview = nil
+        previewNumber = 0
+        active = true
+        hasError = false
+        message = "Starting the game…"
+        keys.removeAll()
+        latchedButtons = 0
+        stickValues = [0, 0, 0, 0]
+        pad = ControllerInput()
+        input = ControllerInput()
+        lastSent = input
+        driver.start(executable: executable, environment: environment) { [weak self] event in self?.receive(event) }
+    }
+
+    private func receive(_ event: LocalSession.Event) {
+        switch event {
+        case let .state(state):
+            session = state
+            if message == "Starting the game…" { message = nil }
+        case let .frame(frame):
+            guard let provider = CGDataProvider(data: frame.pixels as CFData) else { return }
+            let info = CGBitmapInfo(rawValue: frame.bgra
+                ? CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.noneSkipFirst.rawValue
+                : CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.noneSkipLast.rawValue)
+            preview = CGImage(width: frame.width, height: frame.height, bitsPerComponent: 8, bitsPerPixel: 32,
+                              bytesPerRow: frame.width * 4, space: (CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()),
+                              bitmapInfo: info, provider: provider, decode: nil,
+                              shouldInterpolate: true, intent: .defaultIntent)
+            previewNumber = frame.number
+        case let .error(text):
+            message = text
+            hasError = true
+        case let .exit(status):
+            active = false
+            session = nil
+            resetKeys()
+            if let status, status != 0 {
+                message = "Game exited with status \(status). See the game’s terminal output."
+                hasError = true
+            } else if !hasError {
+                message = "Session ended."
+            }
+        }
+    }
+
+    func playPause() {
+        guard let session, !session.pending else { return }
+        if session.canAdvance {
+            updateInput()
+            driver.send { try $0.resume() }
+        } else if session.mode == .running || session.mode == .stepping {
+            driver.send { try $0.pause() }
+        }
+    }
+
+    func step(_ count: UInt32) {
+        guard let session, session.canAdvance, count > 0 else { return }
+        if session.limit > 0, UInt64(count) > session.limit - session.checkpoint {
+            message = "Only \(session.limit - session.checkpoint) intervals remain."
+            hasError = true
+            return
+        }
+        updateInput()
+        driver.send { try $0.step(count) }
+    }
+
+    func stop(completion: (() -> Void)? = nil) { driver.stop(completion: completion) }
+
+    func exportMovie() {
+        guard session?.canExport == true, session?.mode == .paused, session?.pending == false else { return }
+        let panel = NSSavePanel()
+        panel.title = "Export TAS Input Movie"
+        panel.nameFieldStringValue = "input-script.bin"
+        panel.prompt = "Export"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        exportMovie(to: url)
+    }
+
+    func exportMovie(to url: URL) {
+        guard session?.canExport == true, session?.mode == .paused, session?.pending == false else { return }
+        driver.send { [weak self] connection in
+            let movie = try connection.exportMovie()
+            try movie.write(to: url, options: .atomic)
+            DispatchQueue.main.async {
+                self?.message = "Exported \(url.lastPathComponent)."
+                self?.hasError = false
+            }
+        }
+    }
+
+    func setButton(_ button: PadButton, pressed: Bool) {
+        let next = pressed ? latchedButtons | button.bit : latchedButtons & ~button.bit
+        guard next != latchedButtons else { return }
+        latchedButtons = next
+        updateInput()
+    }
+
+    func setStickAxis(_ axis: Int, value: Int) {
+        stickValues[axis] = Self.clampStickAxis(value)
+        updateInput()
+    }
+
+    func setStick(startingAt firstAxis: Int, x: Int, y: Int) {
+        stickValues.replaceSubrange(firstAxis..<(firstAxis + 2), with: [Self.clampStickAxis(x), Self.clampStickAxis(y)])
+        updateInput()
+    }
+
+    func clearInput() {
+        keys.removeAll()
+        latchedButtons = 0
+        stickValues = [0, 0, 0, 0]
+        updateInput()
+    }
+
+    func resetKeys() {
+        keys.removeAll()
+        pad = ControllerInput()
+        updateInput()
+    }
+
+    func handleKey(_ event: NSEvent) -> Bool {
+        let code = event.keyCode
+        let down = event.type == .keyDown
+        if !down, keys.remove(code) != nil {
+            updateInput()
+            return true
+        }
+        guard active, !(event.window?.firstResponder is NSTextView),
+              NSApp.modalWindow == nil,
+              event.modifierFlags.intersection([.command, .control, .option]).isEmpty else { return false }
+        if code == 35 || code == 45 { // P / N
+            if down && !event.isARepeat {
+                if code == 35 { playPause() } else { step(1) }
+            }
+            return true
+        }
+        guard session?.live == true, Self.keyButtons[code] != nil || [0, 1, 2, 13, 56].contains(code) else {
+            return false
+        }
+        if down, keys.insert(code).inserted { updateInput() }
+        return true
+    }
+
+    func pollGamepad() {
+        var current = ControllerInput()
+        if active, NSApp.isActive, NSApp.modalWindow == nil,
+           let gamepad = GCController.controllers().first?.extendedGamepad {
+            let buttons: [(PadButton, GCControllerButtonInput?)] = [
+                (.a, gamepad.buttonB), (.b, gamepad.buttonA), (.x, gamepad.buttonY), (.y, gamepad.buttonX),
+                (.l, gamepad.leftShoulder), (.r, gamepad.rightShoulder),
+                (.zl, gamepad.leftTrigger), (.zr, gamepad.rightTrigger),
+                (.plus, gamepad.buttonMenu), (.minus, gamepad.buttonOptions),
+                (.lStick, gamepad.leftThumbstickButton), (.rStick, gamepad.rightThumbstickButton),
+                (.left, gamepad.dpad.left), (.right, gamepad.dpad.right),
+                (.up, gamepad.dpad.up), (.down, gamepad.dpad.down)
+            ]
+            for (button, value) in buttons where value?.isPressed == true { current.buttons |= button.bit }
+            current.sticks = [gamepad.leftThumbstick.xAxis, gamepad.leftThumbstick.yAxis,
+                              gamepad.rightThumbstick.xAxis, gamepad.rightThumbstick.yAxis].map {
+                abs($0.value) < 0.09 ? 0 : Self.axis(Double($0.value))
+            }
+        }
+        if current != pad {
+            pad = current
+            updateInput()
+        }
+    }
+
+    private func updateInput() {
+        var buttons = latchedButtons | pad.buttons
+        for key in keys { buttons |= Self.keyButtons[key]?.bit ?? 0 }
+        let dx = (keys.contains(2) ? 1.0 : 0) - (keys.contains(0) ? 1.0 : 0)
+        let dy = (keys.contains(13) ? 1.0 : 0) - (keys.contains(1) ? 1.0 : 0)
+        let strength = (keys.contains(56) ? 0.5 : 1.0) * (dx != 0 && dy != 0 ? 0.707106 : 1)
+        let keyboard = [dx * strength, dy * strength, 0, 0]
+        let limit = Double(Self.stickLimit)
+        let sticks = (0..<4).map { i in
+            Self.axis(Double(stickValues[i]) / limit + Double(pad.sticks[i]) / limit + keyboard[i])
+        }
+        let packet = ControllerInput(buttons: buttons, sticks: sticks)
+        if input != packet { input = packet }
+        guard session?.live == true, packet != lastSent else { return }
+        lastSent = packet
+        driver.send { try $0.setInput(packet) }
+    }
+
+    private static func axis(_ value: Double) -> Int16 {
+        Int16((max(-1, min(1, value)) * Double(stickLimit)).rounded())
+    }
+
+    private static func clampStickAxis(_ value: Int) -> Int {
+        max(-stickLimit, min(stickLimit, value))
+    }
+
+    private static let keyButtons: [UInt16: PadButton] = [
+        38: .a, 40: .b, 32: .x, 34: .y, 49: .b, // J K U I Space
+        12: .l, 14: .r, 17: .zl, 16: .zr, // Q E T Y
+        36: .plus, 51: .minus, 123: .left, 124: .right, 125: .down, 126: .up
+    ]
+}
