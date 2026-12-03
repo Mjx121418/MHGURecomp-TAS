@@ -106,7 +106,7 @@ void ui_toggle_fullscreen(void) {
     set_fullscreen(!(SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN));
 }
 
-int ui_run(void) {
+int ui_run(bool host_input) {
     for (;;) {
         SDL_Event e;
         if (SDL_WaitEventTimeout(&e, 4)) {
@@ -116,9 +116,9 @@ int ui_run(void) {
                     backend_quit();  // (before exit(): runtime/nvn/vulkan/device.c exit_handler says why)
                     exit(0);
                 }
-                host_input_event(&e);
+                if (host_input) host_input_event(&e);
             } while (SDL_PollEvent(&e));
         }
-        host_input_update();
+        if (host_input) host_input_update();
     }
 }

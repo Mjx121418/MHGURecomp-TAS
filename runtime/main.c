@@ -8,6 +8,9 @@
 #include "hle.h"
 #include "kernel.h"
 #include "mods.h"
+#include "tas/boot.h"
+#include "tas/kernel.h"
+#include "tas/pacer.h"
 
 const char *g_game_dir = "game";  // folder holding exefs/ and romfs/ (the player's own dump)
 
@@ -43,7 +46,8 @@ static void boot(const char *root) {
     loader_load(exefs);
     kernel_init();
     dispatch_init();
-    forge_init();  // (Forge plugins in the mods: runtime/forge.c)
+    if (tas_kernel_enabled()) tas_pacer_install();
+    else forge_init();  // (Forge plugins in the mods: runtime/forge.c)
     movelog_init();  // (debug, MHGU_LOG_MOVES: runtime/hle/movelog.c)
 
     uint32_t stack_size = 0x100000;
@@ -118,7 +122,9 @@ int main(int argc, char **argv) {
     }
     { void fnprof_init(void); fnprof_init(); }
     crash_handler_install();
+    uint64_t checkpoints = tas_boot_checkpoints();
     ui_init();
-    boot(g_game_dir);
-    return ui_run();
+    if (checkpoints) tas_boot_start(boot, g_game_dir, checkpoints);
+    else boot(g_game_dir);
+    return ui_run(!checkpoints);
 }

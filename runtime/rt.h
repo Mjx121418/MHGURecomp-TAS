@@ -94,7 +94,7 @@ uint32_t ipc_connect_named_port(const char *name);
 // ---- ui (window loop, runtime/ui.c; host controls, runtime/host_input.c)
 struct SDL_Window;
 void ui_init(void);                      // SDL and the game window, before the guest starts (the renderer uses it)
-int ui_run(void);                        // the host main thread's event loop
+int ui_run(bool host_input);             // the host main thread's event loop
 struct SDL_Window *ui_window(void);
 void ui_toggle_fullscreen(void);         // Alt+Enter: windowed <-> full screen
 extern volatile uint64_t g_present_count;  // frames the game presented (the renderer counts them)

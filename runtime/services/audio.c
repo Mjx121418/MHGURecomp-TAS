@@ -4,11 +4,54 @@
 #include <stdio.h>
 #include <math.h>
 #include <time.h>
+#include <limits.h>
 
 #include <SDL3/SDL.h>
 
 #include "../hle.h"
 #include "../ipc.h"
+#include "../tas/kernel.h"
+
+typedef struct {
+    uint64_t id, origin, samples;
+} AudioClock;
+
+static uint64_t audio_now(void) {
+    pthread_mutex_lock(&g_klock);
+    tas_kernel_require_source_locked();
+    uint64_t tick = tas_kernel_now_locked();
+    pthread_mutex_unlock(&g_klock);
+    return tick;
+}
+
+static uint64_t audio_source_id(bool renderer) {
+    static uint32_t renderers, outputs;
+    uint32_t *ordinal = renderer ? &renderers : &outputs;
+    if (*ordinal == UINT32_MAX) FATAL("TAS audio: source ID limit\n");
+    return (renderer ? TAS_EVENT_AUDIO_RENDERER : TAS_EVENT_AUDIO_OUT) + ++*ordinal;
+}
+
+static void audio_check(TasSchedResult result) {
+    if (result != TAS_SCHED_OK) FATAL("TAS audio: timer operation failed (%u)\n", (unsigned)result);
+}
+
+static void audio_add_samples(AudioClock *clock, uint64_t samples) {
+    if (samples > UINT64_MAX - clock->samples) FATAL("TAS audio: sample count overflow\n");
+    clock->samples += samples;
+}
+
+static void audio_arm(const AudioClock *clock, uint32_t rate, TasKernelCallback callback, void *context) {
+    uint64_t deadline;
+    if (!tas_sample_deadline(clock->origin, clock->samples, rate, &deadline))
+        FATAL("TAS audio: sample timeline overflow\n");
+    audio_check(tas_kernel_deadline(clock->id, deadline, callback, context));
+}
+
+static void audio_signal(KEvent *event) {
+    pthread_mutex_lock(&g_klock);
+    kernel_signal(event);
+    pthread_mutex_unlock(&g_klock);
+}
 
 // ------------------------------------------------------------------ audren: a CPU mixer modelled on
 // Ryujinx's AudioRenderer (VoiceState / DataSourceHelper / StateUpdater, copies in notes/ryujinx_audio).
@@ -100,6 +143,8 @@ typedef struct {
     uint32_t wav_bytes;
     pthread_t thread;
     volatile bool quit;  // reboot (audio_reset)
+    AudioClock clock;
+    Service *service;
 } Renderer;
 
 static float clampf(float v, float lo, float hi) { return v < lo ? lo : v > hi ? hi : v; }
@@ -978,6 +1023,53 @@ static void wav_header(FILE *f, uint32_t bytes) {
     fseek(f, 0, SEEK_END);
 }
 
+static void controlled_playback(SDL_AudioStream *stream, const void *data, uint64_t bytes,
+                                uint64_t bytes_per_second) {
+    if (!stream || !data || bytes > INT_MAX) return;
+    // Bound the host queue during unpaced replay. Guest completion follows the sample clock.
+    int queued = SDL_GetAudioStreamQueued(stream);
+    if (queued < 0 || (uint64_t)queued + bytes > bytes_per_second / 4) return;
+    apply_gain(stream);
+    SDL_PutAudioStreamData(stream, data, (int)bytes);
+}
+
+static bool renderer_mix_frame(Renderer *r, float *out, uint32_t frame_bytes) {
+    pthread_mutex_lock(&r->lock);
+    bool playing = r->state == 0;
+    if (playing) {
+        render_frame(r, out);
+        r->elapsed_frames++;
+    } else memset(out, 0, frame_bytes);
+    pthread_mutex_unlock(&r->lock);
+    return playing;
+}
+
+static void renderer_write_wav(Renderer *r, const float *out, uint32_t frame_bytes, bool playing) {
+    if (r->wav && playing) {
+        fwrite(out, 1, frame_bytes, r->wav);
+        r->wav_bytes += frame_bytes;
+        if ((r->elapsed_frames & 255) == 0) { wav_header(r->wav, r->wav_bytes); fflush(r->wav); }
+    }
+}
+
+static void renderer_schedule(Renderer *r);
+
+static void renderer_controlled_tick(void *context) {
+    Renderer *r = context;
+    float out[2 * 4096];
+    uint32_t frame_bytes = r->sample_count * 2 * sizeof(float);
+    bool playing = renderer_mix_frame(r, out, frame_bytes);
+    controlled_playback(r->stream, out, frame_bytes, (uint64_t)r->sample_rate * 2 * sizeof(float));
+    renderer_write_wav(r, out, frame_bytes, playing);
+    renderer_schedule(r);
+    audio_signal(r->event);
+}
+
+static void renderer_schedule(Renderer *r) {
+    audio_add_samples(&r->clock, r->sample_count);
+    audio_arm(&r->clock, r->sample_rate, renderer_controlled_tick, r);
+}
+
 static void *renderer_tick(void *arg) {
     Renderer *r = arg;
     float out[2 * 4096];
@@ -1009,23 +1101,10 @@ static void *renderer_tick(void *arg) {
             if (next > t) { struct timespec ts = {0, (long)(next - t)}; nanosleep(&ts, NULL); }
             next += (uint64_t)N * 1000000000ull / r->sample_rate;
         }
-        pthread_mutex_lock(&r->lock);
-        if (r->state == 0) {
-            render_frame(r, out);
-            r->elapsed_frames++;
-        } else {
-            memset(out, 0, frame_bytes);
-        }
-        pthread_mutex_unlock(&r->lock);
+        bool playing = renderer_mix_frame(r, out, frame_bytes);
         if (r->stream) { apply_gain(r->stream); SDL_PutAudioStreamData(r->stream, out, frame_bytes); }
-        if (r->wav && r->state == 0) {
-            fwrite(out, 1, frame_bytes, r->wav);
-            r->wav_bytes += frame_bytes;
-            if ((r->elapsed_frames & 255) == 0) { wav_header(r->wav, r->wav_bytes); fflush(r->wav); }
-        }
-        pthread_mutex_lock(&g_klock);
-        kernel_signal(r->event);
-        pthread_mutex_unlock(&g_klock);
+        renderer_write_wav(r, out, frame_bytes, playing);
+        audio_signal(r->event);
     }
     return NULL;
 }
@@ -1378,6 +1457,7 @@ static void audio_device(Service *s, IpcReq *req, IpcResp *resp) {
 
 typedef struct AudioOut AudioOut;
 static void audio_track(Renderer *r, AudioOut *a);
+static void renderer_close(Service *s);
 
 SERVICE("audren:u", audren_u) {
     (void)s;
@@ -1390,6 +1470,9 @@ SERVICE("audren:u", audren_u) {
         r->splitters = p[9];
         r->revision = p[12];
         r->state = 1;
+        bool controlled = tas_kernel_enabled();
+        if (controlled && (!r->sample_rate || !r->sample_count || r->sample_count > 4096))
+            FATAL("TAS audio: invalid renderer sample format\n");
         if (r->voices > 1024) r->voices = 1024;
         r->nmix = r->submixes + 1;
         pthread_mutex_init(&r->lock, NULL);
@@ -1400,11 +1483,17 @@ SERVICE("audren:u", audren_u) {
         r->fx = calloc(r->effects ? r->effects : 1, sizeof(Effect));
         renderer_open_output(r);
         r->event = kernel_create_event_pair(&r->event_w, &r->event_r);
-        pthread_create(&r->thread, NULL, renderer_tick, r);
+        r->service = service_new("IAudioRenderer", audio_renderer, r);
+        if (controlled) {
+            r->clock.id = audio_source_id(true);
+            r->clock.origin = audio_now();
+            r->service->on_close = renderer_close;
+            renderer_schedule(r);
+        } else pthread_create(&r->thread, NULL, renderer_tick, r);
         audio_track(r, NULL);
         LOG("[audren] renderer %u Hz, %u samples/frame, %u voices, %u mixes, %u mix buffers, %u splitters, %u effects, revision %.4s\n",
             r->sample_rate, r->sample_count, r->voices, r->nmix, r->mix_buffers, r->splitters, r->effects, (const char *)&r->revision);
-        ipc_return_object(resp, service_new("IAudioRenderer", audio_renderer, r));
+        ipc_return_object(resp, r->service);
         break;
     }
     case 1: OUT(uint64_t, 0) = 0x1000000; resp_size(resp, 8); break;  // GetWorkBufferSize: 16 MB
@@ -1428,6 +1517,10 @@ typedef struct AudioOut {
     pthread_mutex_t lock;
     pthread_t thread;
     volatile bool quit;  // reboot (audio_reset)
+    AudioClock clock;
+    uint64_t paused_at;
+    bool active_buffer, armed;
+    Service *service;
 } AudioOut;
 
 // Every renderer / audio out of this boot: a reboot stops their threads (they read guest memory and signal this
@@ -1446,22 +1539,57 @@ static void audio_track(Renderer *r, AudioOut *a) {
 
 static void audout_free(AudioOut *a) {
     a->quit = true;
-    pthread_join(a->thread, NULL);
+    if (a->clock.id) {
+        if (a->armed) audio_check(tas_kernel_cancel(a->clock.id));
+    } else pthread_join(a->thread, NULL);
     if (a->stream) SDL_DestroyAudioStream(a->stream);
     if (a->wav) fclose(a->wav);
+    a->service->state = NULL;
+    pthread_mutex_destroy(&a->lock);
     free(a);
+}
+
+static void renderer_free(Renderer *r) {
+    r->quit = true;
+    if (r->clock.id) audio_check(tas_kernel_cancel(r->clock.id));
+    else pthread_join(r->thread, NULL);
+    if (r->stream) SDL_DestroyAudioStream(r->stream);
+    if (r->wav) { wav_header(r->wav, r->wav_bytes); fclose(r->wav); }
+    for (uint32_t i = 0; i < r->nmix; i++) free(r->mix[i].buf);
+    if (r->spl) for (uint32_t i = 0; i < r->splitters; i++) free(r->spl[i].dest);
+    for (uint32_t i = 0; i < r->effects; i++) {
+        Reverb *rv = &r->fx[i].rv;
+        I3dl2 *i3 = &r->fx[i].i3;
+        free(rv->pre.buf); free(rv->fc.buf); free(i3->pre.buf); free(i3->fc.buf);
+        for (unsigned k = 0; k < 4; k++) {
+            free(rv->fdn[k].buf); free(rv->decay[k].dl.buf);
+            free(i3->fdn[k].buf); free(i3->decay1[k].dl.buf); free(i3->decay2[k].dl.buf);
+        }
+    }
+    free(r->voice); free(r->chres); free(r->chst); free(r->mix); free(r->fx);
+    free(r->spl); free(r->sdest);
+    r->service->state = NULL;
+    pthread_mutex_destroy(&r->lock);
+    free(r);
+}
+
+static void renderer_close(Service *s) {
+    Renderer *r = s->state;
+    if (!r) return;
+    pthread_mutex_lock(&g_track_lock);
+    for (unsigned i = 0; i < 8; i++) if (g_rens[i] == r) g_rens[i] = NULL;
+    pthread_mutex_unlock(&g_track_lock);
+    renderer_free(r);
 }
 
 // The game closes its IAudioOut after every movie (the title's attract loop opens one per showing): stop the
 // thread and the output stream then, or each showing leaves both running and fills g_outs.
 static void audout_close(Service *s) {
     AudioOut *a = s->state;
-    bool mine = false;
+    if (!a) return;
     pthread_mutex_lock(&g_track_lock);
-    for (int i = 0; i < 8; i++) if (g_outs[i] == a) { g_outs[i] = NULL; mine = true; }
+    for (int i = 0; i < 8; i++) if (g_outs[i] == a) g_outs[i] = NULL;
     pthread_mutex_unlock(&g_track_lock);
-    if (!mine) return;  // (a reboot already closed it)
-    s->state = NULL;
     audout_free(a);
     LOG("[audout] closed\n");
 }
@@ -1471,19 +1599,56 @@ RT_ON_RESET(audio_reset) {
     for (int i = 0; i < 8; i++) {
         Renderer *r = g_rens[i];
         if (r) {
-            r->quit = true;
-            pthread_join(r->thread, NULL);
-            if (r->stream) SDL_DestroyAudioStream(r->stream);
-            if (r->wav) { wav_header(r->wav, r->wav_bytes); fclose(r->wav); }
-            for (uint32_t m = 0; m < r->nmix; m++) free(r->mix[m].buf);
-            free(r->voice), free(r->chres), free(r->chst), free(r->mix), free(r->fx);  // (reverb delay lines leak)
-            free(r);
+            renderer_free(r);
             g_rens[i] = NULL;
             n++;
         }
         if (g_outs[i]) { audout_free(g_outs[i]); g_outs[i] = NULL; n++; }
     }
     LOG("[audio] reboot: %d outputs closed\n", n);
+}
+
+// Caller holds the output queue lock.
+static void audout_release(AudioOut *a, uint64_t frames) {
+    if (a->released_n < 64) a->released[a->released_n++] = a->tags[0];
+    memmove(a->tags, a->tags + 1, (a->queued - 1) * 8);
+    memmove(a->sizes, a->sizes + 1, (a->queued - 1) * 8);
+    memmove(a->datas, a->datas + 1, (a->queued - 1) * 8);
+    a->queued--;
+    a->played += frames;
+}
+
+static void audout_schedule(AudioOut *a, bool continuing);
+
+static void audout_controlled_tick(void *context) {
+    AudioOut *a = context;
+    pthread_mutex_lock(&a->lock);
+    uint64_t size = a->sizes[0], data = a->datas[0];
+    uint64_t frame_bytes = 2u * a->channels;
+    if (data) {
+        const void *pcm = G2H(data);
+        controlled_playback(a->stream, pcm, size, a->rate * frame_bytes);
+        if (a->wav) { fwrite(pcm, 1, size, a->wav); a->wav_bytes += (uint32_t)size; }
+    }
+    audout_release(a, size / frame_bytes);
+    a->active_buffer = a->armed = false;
+    pthread_mutex_unlock(&a->lock);
+    audout_schedule(a, true);
+    audio_signal(a->event);
+}
+
+static void audout_schedule(AudioOut *a, bool continuing) {
+    if (a->armed || a->state || !a->queued) return;
+    if (!a->active_buffer) {
+        if (!continuing) {
+            a->clock.origin = audio_now();
+            a->clock.samples = 0;
+        }
+        audio_add_samples(&a->clock, a->sizes[0] / (2u * a->channels));
+        a->active_buffer = true;
+    }
+    audio_arm(&a->clock, a->rate, audout_controlled_tick, a);
+    a->armed = true;
 }
 
 // Buffers are copied into an SDL stream and released once the stream has drained below its target, so the
@@ -1517,18 +1682,9 @@ static void *audout_thread(void *arg) {
         }
         if (a->wav && data) { fwrite((const void *)G2H((uint32_t)data), 1, size, a->wav); a->wav_bytes += (uint32_t)size; }
         pthread_mutex_lock(&a->lock);
-        if (a->queued && a->tags[0] == tag) {
-            if (a->released_n < 64) a->released[a->released_n++] = a->tags[0];
-            memmove(a->tags, a->tags + 1, (a->queued - 1) * 8);
-            memmove(a->sizes, a->sizes + 1, (a->queued - 1) * 8);
-            memmove(a->datas, a->datas + 1, (a->queued - 1) * 8);
-            a->queued--;
-            a->played += frames;
-        }
+        if (a->queued && a->tags[0] == tag) audout_release(a, frames);
         pthread_mutex_unlock(&a->lock);
-        pthread_mutex_lock(&g_klock);
-        kernel_signal(a->event);
-        pthread_mutex_unlock(&g_klock);
+        audio_signal(a->event);
     }
     return NULL;
 }
@@ -1542,8 +1698,23 @@ static void audio_out(Service *s, IpcReq *req, IpcResp *resp) {
     }
     switch (req->cmd) {
     case 0: OUT(uint32_t, 0) = a->state; resp_size(resp, 4); break;   // GetAudioOutState
-    case 1: a->state = 0; break;                                      // Start
-    case 2: a->state = 1; break;                                      // Stop
+    case 1:  // Start, resuming the remaining duration of a paused buffer.
+        if (a->clock.id && a->state && a->active_buffer) {
+            uint64_t paused = audio_now() - a->paused_at;
+            if (paused >= TAS_NEVER - a->clock.origin) FATAL("TAS audio: pause duration overflow\n");
+            a->clock.origin += paused;
+        }
+        a->state = 0;
+        if (a->clock.id) audout_schedule(a, false);
+        break;
+    case 2:  // Stop
+        if (a->clock.id && a->armed) {
+            a->paused_at = audio_now();
+            audio_check(tas_kernel_cancel(a->clock.id));
+            a->armed = false;
+        }
+        a->state = 1;
+        break;
     case 3: case 7: {  // AppendAudioOutBuffer(tag) <- AudioOutBuffer {next, samples, capacity, size, offset}
         IpcBuf *b = in_buf(req, 0);
         uint64_t tag = IN(uint64_t, 0);
@@ -1563,6 +1734,7 @@ static void audio_out(Service *s, IpcReq *req, IpcResp *resp) {
             a->queued++;
         }
         pthread_mutex_unlock(&a->lock);
+        if (a->clock.id) audout_schedule(a, false);
         break;
     }
     case 4: resp->copy_handles[resp->ncopy++] = a->ev_r; break;  // RegisterBufferEvent
@@ -1619,7 +1791,10 @@ SERVICE("audout:u", audout_u) {
                 SDL_ResumeAudioStreamDevice(a->stream);
             }
         }
-        pthread_create(&a->thread, NULL, audout_thread, a);
+        a->service = service_new("IAudioOut", audio_out, a);
+        a->service->on_close = audout_close;
+        if (tas_kernel_enabled()) a->clock.id = audio_source_id(false);
+        else pthread_create(&a->thread, NULL, audout_thread, a);
         audio_track(NULL, a);
         IpcBuf *b = out_buf(req, 0);
         if (b && b->size) strncpy((char *)G2H((uint32_t)b->addr), "DeviceOut", b->size);
@@ -1628,9 +1803,7 @@ SERVICE("audout:u", audout_u) {
         OUT(uint32_t, 8) = 2;  // PCM16
         OUT(uint32_t, 12) = 1; // stopped
         resp_size(resp, 16);
-        Service *svc = service_new("IAudioOut", audio_out, a);
-        svc->on_close = audout_close;
-        ipc_return_object(resp, svc);
+        ipc_return_object(resp, a->service);
         LOG("[audout] opened %u Hz, %u ch\n", a->rate, a->channels);
         break;
     }

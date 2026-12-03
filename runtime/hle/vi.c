@@ -3,6 +3,7 @@
 
 #include "../hle.h"
 #include "../kernel.h"
+#include "../tas/kernel.h"
 
 static uint32_t vsync_r, vsync_w;
 static KEvent *vsync_event;
@@ -10,9 +11,15 @@ uint32_t vi_vsync_handle(void) { return vsync_r; }
 volatile uint64_t g_vsync_count;
 uint32_t g_native_window;
 
+static void vsync_deliver(void *context) {
+    __atomic_add_fetch(&g_vsync_count, 1, __ATOMIC_RELAXED);
+    pthread_mutex_lock(&g_klock);
+    kernel_signal(context);
+    pthread_mutex_unlock(&g_klock);
+}
+
 // The display signals at 60 Hz. The guest's frame limiter sets its own frame cadence.
 static void *vsync_thread(void *arg) {
-    (void)arg;
     const uint64_t period = 1000000000ull / 60;
     uint64_t next = plat_now_ns();
     for (;;) {
@@ -20,10 +27,7 @@ static void *vsync_thread(void *arg) {
         plat_sleep_until_ns(next);
         uint64_t now = plat_now_ns();
         if (now > next + period * 3) next = now;  // don't burst-signal to catch up
-        __atomic_add_fetch(&g_vsync_count, 1, __ATOMIC_RELAXED);
-        pthread_mutex_lock(&g_klock);
-        kernel_signal(vsync_event);
-        pthread_mutex_unlock(&g_klock);
+        vsync_deliver(arg);
     }
     return NULL;
 }
@@ -65,8 +69,14 @@ HLE_FUNC("_ZN2nn2vi15GetNativeWindowEPPvPNS0_5LayerE", vi_get_native_window) {
 HLE_FUNC("_ZN2nn2vi20GetDisplayVsyncEventEPNS_2os15SystemEventTypeEPNS0_7DisplayE", vi_get_vsync_event) {
     if (!vsync_event) {
         vsync_event = kernel_create_event_pair(&vsync_w, &vsync_r);
-        pthread_t t;
-        pthread_create(&t, NULL, vsync_thread, NULL);
+        if (tas_kernel_enabled()) {
+            TasSchedResult result = tas_kernel_periodic(TAS_EVENT_DISPLAY, TAS_DISPLAY_TICKS,
+                                                       vsync_deliver, vsync_event);
+            if (result != TAS_SCHED_OK) FATAL("TAS display: event registration failed (%u)\n", (unsigned)result);
+        } else {
+            pthread_t t;
+            pthread_create(&t, NULL, vsync_thread, vsync_event);
+        }
     }
     // nn::os::AttachReadableHandleToSystemEvent(event, handle, managed=false, clear_mode=AutoClear)
     c->r[1] = vsync_r;

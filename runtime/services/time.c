@@ -1,17 +1,24 @@
 // time:u / time:a / time:s
+#include <errno.h>
 #include <string.h>
 #include <time.h>
 
 #include "../hle.h"
 #include "../ipc.h"
+#include "../tas/kernel.h"
+
+#define TIME_OVERFLOW MAKE_RESULT(116, 201)
 
 static const uint8_t clock_uuid[16] = {0x4d, 0x48, 0x47, 0x55, 0x52, 0x65, 0x63, 0x6f, 1, 2, 3, 4, 5, 6, 7, 8};
 
-static int64_t steady_seconds(void) { return (int64_t)(rt_ticks() / 19200000ull); }
-static int64_t unix_now(void) { return (int64_t)time(NULL); }
+static int64_t steady_seconds(void) { return (int64_t)(rt_ticks() / TAS_TICK_HZ); }
+static int64_t unix_now(void) {
+    return tas_kernel_enabled() ? tas_kernel_unix_now() : (int64_t)time(NULL);
+}
 
 static void write_system_context(uint8_t *p) {  // SystemClockContext (0x20)
-    int64_t steady = steady_seconds(), off = unix_now() - steady;
+    int64_t steady = steady_seconds();
+    int64_t off = tas_kernel_enabled() ? tas_kernel_unix_epoch() : unix_now() - steady;
     memcpy(p, &off, 8);
     memcpy(p + 8, &steady, 8);
     memcpy(p + 0x10, clock_uuid, 16);
@@ -46,11 +53,15 @@ static void steady_clock(Service *s, IpcReq *req, IpcResp *resp) {
     }
 }
 
-static void to_calendar(int64_t t, IpcResp *resp, int utc) {
+static void to_calendar(int64_t t, IpcResp *resp, bool utc) {
+    utc = utc || tas_kernel_enabled();
     time_t tt = (time_t)t;
-    struct tm tm, g;
-    if (utc) gmtime_r(&tt, &tm); else localtime_r(&tt, &tm);
-    gmtime_r(&tt, &g);
+    struct tm tm;
+    if ((int64_t)tt != t || !(utc ? gmtime_r(&tt, &tm) : localtime_r(&tt, &tm)) ||
+        tm.tm_year < -1900 || tm.tm_year > UINT16_MAX - 1900) {
+        resp->result = TIME_OVERFLOW;
+        return;
+    }
     uint8_t *o = resp->data;
     uint16_t year = (uint16_t)(tm.tm_year + 1900);
     memcpy(o, &year, 2);
@@ -60,7 +71,7 @@ static void to_calendar(int64_t t, IpcResp *resp, int utc) {
     memcpy(o + 8, &wday, 4);
     memcpy(o + 12, &yday, 4);
 #ifdef _WIN32
-    int32_t gmtoff = utc ? 0 : (int32_t)difftime(_mkgmtime(&tm), _mkgmtime(&g));
+    int32_t gmtoff = utc ? 0 : (int32_t)difftime(_mkgmtime(&tm), tt);
 #else
     int32_t gmtoff = utc ? 0 : (int32_t)tm.tm_gmtoff;
 #endif
@@ -74,8 +85,8 @@ static void timezone_service(Service *s, IpcReq *req, IpcResp *resp) {
     (void)s;
     switch (req->cmd) {
     case 0: memcpy(resp->data, "UTC", 4); resp_size(resp, 0x24); break;
-    case 100: to_calendar(IN(int64_t, 0), resp, 1); break;
-    case 101: to_calendar(IN(int64_t, 0), resp, 0); break;
+    case 100: to_calendar(IN(int64_t, 0), resp, true); break;
+    case 101: to_calendar(IN(int64_t, 0), resp, false); break;
     case 201: {  // ToPosixTimeWithMyRule
         const uint8_t *in = req->data;
         struct tm tm = {0};
@@ -83,7 +94,16 @@ static void timezone_service(Service *s, IpcReq *req, IpcResp *resp) {
         memcpy(&year, in, 2);
         tm.tm_year = year - 1900; tm.tm_mon = in[2] - 1; tm.tm_mday = in[3];
         tm.tm_hour = in[4]; tm.tm_min = in[5]; tm.tm_sec = in[6]; tm.tm_isdst = -1;
-        int64_t t = mktime(&tm);
+        int64_t t;
+        if (tas_kernel_enabled()) {
+            errno = 0;
+#ifdef _WIN32
+            t = _mkgmtime(&tm);
+#else
+            t = timegm(&tm);
+#endif
+            if (t == -1 && errno) { resp->result = TIME_OVERFLOW; break; }
+        } else t = mktime(&tm);
         IpcBuf *b = out_buf(req, 0);
         if (b) memcpy(BUFP(b), &t, 8);
         OUT(uint32_t, 0) = 1;

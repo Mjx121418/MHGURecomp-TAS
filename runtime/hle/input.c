@@ -5,6 +5,7 @@
 
 #include "../hle.h"
 #include "../kernel.h"
+#include "../tas/input.h"
 #include "input.h"
 
 static volatile uint64_t g_buttons;
@@ -48,6 +49,7 @@ static void fill_state(Cpu *c) {
     memcpy(s + 28, &ry, 4);
     uint32_t attr = 1;  // IsConnected
     memcpy(s + 32, &attr, 4);
+    tas_input_observe_npad(s);
 }
 HLE_FUNC("_ZN2nn3hid12GetNpadStateEPNS0_16NpadFullKeyStateERKj", hid_state_fullkey) { fill_state(c); }
 HLE_FUNC("_ZN2nn3hid12GetNpadStateEPNS0_16NpadJoyDualStateERKj", hid_state_dual) { fill_state(c); }

@@ -103,6 +103,142 @@ A separate Linux ARM64 run used the null renderer and `-O0` generated code. Fram
 copied save and reached the original town update at `0x8bd0fc`. The harness stopped the run after 1,280 logged
 frames. The Linux test build used ARM64 signal register fields in a temporary copy of the Linux host adapter.
 
+## Deterministic scheduler kernel integration
+
+The runtime links a controller-driven scheduler with a 19.2 MHz virtual clock. The controller opts
+in before starting guest threads. Each guest keeps its native stack and runs when the scheduler
+grants its thread the execution token. The kernel uses virtual deadlines for sleeps and waits, and
+supplies seeded entropy for GetInfo. The scheduler dispatches due device events before expiring
+waits at the same tick, then runs ready threads in FIFO order. A guest counter read samples the
+virtual tick and gives other ready threads a turn, like SleepThread(0). The controller can read
+the clock without yielding. A guest keeps the token until an explicit scheduling point such as
+a wait, a clock read, or a frame boundary. There is no 256-visit limit. A guest that loops forever
+without reaching a scheduling point would hold the token indefinitely.
+
+The Switch system clock in TAS mode starts at 2000-01-01 00:00:00 UTC and advances with
+the 19.2 MHz virtual tick counter. Set `MHGU_TAS_UNIX_EPOCH` to Unix seconds to choose
+a different origin. The launcher logs the effective epoch. Clock contexts and both
+directions of calendar conversion use UTC. A wall-clock read samples the current virtual
+tick without handing off the execution token. Ordinary play uses the host clock and timezone.
+An ARM64 Linux fixture verified both modes, including shared-memory clock contexts, leap-day
+conversion, and a scheduler pause with a change in host time. Two headless ARM64 Linux
+replays of the first 700 Quest 425 input packets used the same guest epoch with different
+host timezones and matched all 701 checkpoint ticks and 700 player-one polls.
+
+The 13 scheduler and clock tests from the sibling checkout passed. A Linux ARM64 kernel fixture
+produced identical dispatches and results in 32 runs with varied host thread delays. It exercised
+thread start, yield, join, virtual sleeps, a wait woken by an unrelated signal, a signal at the
+exact timeout tick, and address arbitration while an expired waiter was still on its wait list.
+
+The regular launcher selects host timing. A headless Linux ARM64 smoke test with scripted input
+loaded the copied save and reached the town update at `0x8bd0fc` after 1,216 logged presents.
+
+The controlled frame limiter waits at the ROM polling call at `0xda5d4c`. It derives the
+deadline from the accumulated game clock, excluded ticks, time scale, and the original
+frame-rate target. The guest then takes its normal clock reading and computes its update step.
+A Linux ARM64 fixture ran the recompiled limiter at 30 and 60 Hz with excluded time and
+checked both wake ticks and the display deadlines delivered during the waits.
+
+With the scheduler enabled, VI registers the display event on the virtual 60 Hz timeline.
+The controller signals the same guest event at successive 320,000-tick boundaries. The
+Linux ARM64 fixture attached the handle through the recompiled SDK and woke at ticks
+640,000, 960,000, and 1,280,000 across 17 runs with aligned and off-grid registration.
+It also verified the host display signals in ordinary mode.
+
+Controlled audio runs the existing mixer and releases AudioOut buffers at virtual deadlines
+derived from cumulative sample counts. AudioOut preserves the remaining duration of a paused
+buffer. Closing either service cancels its deadline before freeing the service state. SDL
+playback uses a bounded host queue. Guest completions follow the virtual sample clock.
+An ARM64 Linux fixture reproduced 1,030 audio deliveries across eight runs. It checked
+44.1 kHz timing, pause and resume, the released tags and played-sample count, and timer
+cancellation over 80 close and reopen cycles. It exercised host-timed signals in ordinary mode.
+
+Set `MHGU_TAS_BOOT_CHECKPOINTS` to a positive count to run the controlled launcher with neutral
+input. The controller steps to each entry of the ROM frame limiter at `0xda5824`, logs the
+virtual tick, and requests SDL shutdown at the chosen count. The launch skips Forge plugins.
+Config and save mounts use the usual paths, including `MHGU_SAVE_DIR` for copied saves.
+For example, `MHGU_TAS_BOOT_CHECKPOINTS=8 ./build/mhgurecomp` requests eight checkpoints.
+
+Two ARM64 Linux launches with the null renderer and separate copies of the same save opened
+the intro movie and matched all 600 checkpoint ticks, ending at virtual tick 329,299,200.
+
+Set `MHGU_TAS_INPUT_SCRIPT` to a binary `MHGUTAS1` movie, such as an `input-script.bin` from
+MHGURecomp-vm, to replay controller input. Input is neutral up to the first checkpoint. Packet
+zero applies between checkpoints one and two. The launcher captures one more checkpoint than
+the number of input packets by default. Set `MHGU_TAS_BOOT_CHECKPOINTS` to a smaller count
+to play a prefix. Each player-one poll checks the physical button bits and four stick axes
+written to guest memory against the chosen packet.
+
+Two ARM64 Linux replays with separate copies of the Quest 425 starting save matched all 701
+checkpoint ticks through the first 700 input packets. Both observed 700 player-one polls, with
+buttons first read at interval 61 and stick input first read at interval 553.
+
+An ARM64 Linux test build with host presentation pacing disabled ran the full 10,776-packet
+Quest 425 movie to checkpoint 10,777 and verified all 10,776 player-one polls. It entered
+Quest 425 at checkpoint 1,182 and was still in the active quest phase when the movie ended.
+The first tick difference from the sibling reference was at checkpoint 158, during the intro movie.
+
+Set `MHGU_TAS_REPLAY_TRACE` to a new file path during a controlled run to write a JSONL trace.
+It records thread dispatches, waits, wakeups, and device dispatches in scheduler order. The
+`detail` field is the wake reason for thread dispatches and wakeups, and the virtual
+deadline for waits and device dispatches. At each paused checkpoint it reads the game and
+global RNG, quest phase, game timer, and selected player and monster state. Unreadable
+fields are null. The final record confirms the requested checkpoint count. Compare traces
+from identical builds, configurations, initial saves, epochs, and input movies.
+
+Two headless ARM64 Linux runs of the full 10,776-packet Quest 425 movie used separate copies
+of the same initial save, the same executable and epoch, and different host presentation
+timing and timezones. The traces matched byte for byte across 1,829,330 scheduler records
+and 10,777 checkpoints, including both RNG states and the selected gameplay fields.
+The final copied-save trees matched. Both runs ended with Quest 425 still active.
+
+`tools/tas_replay.py` prepares two isolated runs and keeps the starting save, settings,
+input movie, and replay evidence together. It verifies both trace footers, reports the
+first differing record, and checks final-save hashes. The manifest records the checkout,
+build, game-data and replay inputs. The normal path uses Vulkan and selects Cocoa on
+macOS. Pass `--headless` when qualifying scheduler behavior with a NULL_GPU build.
+The runner completed the full Quest 425 pair with the ARM64 Linux NULL_GPU build and
+produced the same trace SHA-256 as the two earlier launches. Both traces contain
+10,777 checkpoints, and the two final-save hashes match.
+
+## Frozen native TAS baseline (2026-12-03)
+
+The tag `tas/native-savestate-baseline-v1` fixes the source revision for the uncapped
+scheduler on the ROM-derived branch. Two native Apple M2 launches used Cocoa and Vulkan
+with a 2560×1440 swapchain, the same 2000-01-01 UTC epoch, and separate copies of the
+starting save. All 10,776 controller polls and 10,777 checkpoints matched. The full
+trace also matched the ARM64 Linux null-renderer trace byte for byte, including
+1,829,330 scheduler records and the sampled RNG and gameplay state. Both Mac runs
+ended with Quest 425 still active in stage 8, at virtual tick 6,882,579,200.
+
+The qualification directory is `run/tas-native-qualification/`. It holds both runtime
+logs, traces, the original manifest and result, and the replay inputs. The qualified
+Mach-O executable and bundle are preserved under its `build/` directory. The original
+manifest identifies the tested binaries by hash and records the pre-commit worktree.
+The source tag records the reviewed worktree after qualification.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| Apple Silicon executable | `7050ee52d3150a5db03197584f03b3e4caaf8ebb2af72e0afabf11f914609601` |
+| Apple Silicon game bundle | `28052535579775965173671bf515e5715b81c21f9c440243cd85439dfb2cdcac` |
+| Game exefs tree | `d0412ebdf1efa354b077cd31d2755b7e1a20b3b3d04a6ac4fad7ed5a9cba481e` |
+| Game romfs tree | `d9870980fcf0ec467ad0c1506910501c951f1bda9a1641aca96c2014c0a8d0f5` |
+| Input movie | `4974abe9e18aa9e7a0e612a98cda67179a0b5c3a662c40d1c6ec6f14348452c5` |
+| Initial settings | `1d817b214621e2238445141cd7e909a7c6a45771fdffb951748acc1b0fe4c090` |
+| Initial and final save trees | `ef0a0505af749fe79170e966908eb4580362b2285ac97bd0bf5ac5d4307b13a3` |
+| Replay trace for each Mac run | `58cb91f1013b5e12eda2de122773c8e8c4f4ffc385814ccbc90c614c55d55ff1` |
+
+To repeat the qualification on a Mac with the archived build and the same game dump,
+run the following from the repository root.
+
+```bash
+baseline=run/tas-native-qualification
+python3.12 tools/tas_replay.py --exe "$baseline/build/mhgurecomp" \
+  --data ../MHGURecomp/build/data --movie "$baseline/input-script.bin" \
+  --save "$baseline/initial-save" --config "$baseline/initial-config.ini" \
+  --output run/tas-native-repeat
+```
+
 ## Progress (2026-10-20)
 
 Plays: health & safety -> opening movie (FFmpeg) -> title -> character creation (name typed: see "Text entry") ->

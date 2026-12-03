@@ -285,6 +285,27 @@ Reach the title screen, load a character, start a quest from the Village or Hub,
 Keep `log.txt` with the outcome of those checks. The log records bundle loading, the Vulkan device and the
 presentation rate.
 
+#### Qualify a native TAS replay
+
+Run this from a macOS terminal after building the native runtime. Give the runner a binary movie,
+its starting save directory, and the settings file used for the test. This example uses the Quest 425
+fixture from a sibling MHGURecomp-vm checkout.
+
+```bash
+make -j2 build/mhgurecomp build/mhgugame.dylib
+seed=../MHGURecomp-vm/run/q425-clear-native
+python3.12 tools/tas_replay.py --data ../MHGURecomp/build/data \
+  --movie "$seed/input-script.bin" --save "$seed/initial-save" \
+  --config "$seed/initial-config.ini" --output run/tas-native-qualification
+```
+
+The runner opens two Cocoa windows in sequence, each with its own copy of the starting save and
+settings and an empty cache. It records the Vulkan device and swapchain, verifies shutdown at
+the requested checkpoint, and compares the full traces and final saves. The movie, starting
+conditions, runtime logs, `manifest.json`, and `result.json` stay in the new output directory.
+The manifest fingerprints the executable, game library, exefs, and romfs. A full run reads
+the complete dump once to hash it. Use `--checkpoints 701` to run just the opening prefix.
+
 ## Repository layout
 
 | Folder | What's in it |

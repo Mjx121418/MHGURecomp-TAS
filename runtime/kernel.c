@@ -8,6 +8,7 @@
 
 #include "hle.h"
 #include "kernel.h"
+#include "tas/kernel.h"
 
 // ------------------------------------------------------------------ results
 #define R_OK_ 0
@@ -34,6 +35,7 @@ static __thread KThread *t_cur;
 static KObject *handles[MAX_HANDLES];
 
 static uint32_t handle_alloc(KObject *o) {
+    tas_kernel_require_source_locked();
     for (int i = 1; i < MAX_HANDLES; i++) {
         if (!handles[i]) {
             handles[i] = o;
@@ -67,34 +69,52 @@ static void handle_close(uint32_t h) {
 // Threads blocked in WaitSynchronization; object signals wake only these (caller holds g_klock).
 static KThread *g_syncwaiters;
 
-static void wake(KThread *t) { pthread_cond_signal(&t->cond); }
+static void wake(KThread *t) {
+    if (tas_kernel_enabled()) tas_kernel_wake_locked(t);
+    else pthread_cond_signal(&t->cond);
+}
 
 void kernel_signal(KObject *o) {
+    tas_kernel_require_source_locked();
     o->signaled = true;
     for (KThread *t = g_syncwaiters; t; t = t->snext) wake(t);
 }
 
 // ------------------------------------------------------------------ time
 uint64_t rt_ticks(void) {  // 19.2 MHz system tick
+    if (tas_kernel_enabled()) return tas_kernel_ticks();
     return (uint64_t)((unsigned __int128)plat_now_ns() * 192 / 10000);
 }
 
-static void deadline(struct timespec *ts, int64_t timeout_ns) {
-    clock_gettime(CLOCK_REALTIME, ts);
-    ts->tv_sec += timeout_ns / 1000000000;
-    ts->tv_nsec += timeout_ns % 1000000000;
-    if (ts->tv_nsec >= 1000000000) { ts->tv_sec++; ts->tv_nsec -= 1000000000; }
+typedef union { struct timespec host; uint64_t tick; } KDeadline;
+
+static void deadline(KDeadline *ts, int64_t timeout_ns) {
+    if (tas_kernel_enabled()) {
+        if (!tas_tick_deadline(tas_kernel_now_locked(), (uint64_t)timeout_ns, &ts->tick))
+            FATAL("TAS kernel: wait deadline overflow\n");
+        return;
+    }
+    clock_gettime(CLOCK_REALTIME, &ts->host);
+    ts->host.tv_sec += timeout_ns / 1000000000;
+    ts->host.tv_nsec += timeout_ns % 1000000000;
+    if (ts->host.tv_nsec >= 1000000000) { ts->host.tv_sec++; ts->host.tv_nsec -= 1000000000; }
 }
 
 static pthread_cond_t g_nothread_cond = PTHREAD_COND_INITIALIZER;
 __thread uint64_t g_blocked_ns;  // time this thread spent blocked in the kernel (frame pacing)
 
-static bool kwait(int64_t timeout_ns, const struct timespec *ts) {
+static bool kwait(int64_t timeout_ns, const KDeadline *ts) {
+    if (tas_kernel_enabled()) {
+        uint64_t start = tas_kernel_now_locked();
+        bool notified = tas_kernel_wait_locked(t_cur, timeout_ns < 0 ? TAS_NEVER : ts->tick);
+        g_blocked_ns += tas_kernel_blocked_ns_locked(start);
+        return notified;
+    }
     pthread_cond_t *cv = t_cur ? &t_cur->cond : &g_nothread_cond;
     uint64_t t0 = plat_now_ns();
     bool r = true;
     if (timeout_ns < 0) pthread_cond_wait(cv, &g_klock);
-    else r = pthread_cond_timedwait(cv, &g_klock, ts) == 0;
+    else r = pthread_cond_timedwait(cv, &g_klock, &ts->host) == 0;
     g_blocked_ns += plat_now_ns() - t0;
     return r;
 }
@@ -177,6 +197,19 @@ static uint64_t next_thread_id = 0x50;
 volatile int g_rt_unwind;
 static KThread *g_threads;
 
+TasSchedResult kernel_tas_enable(uint64_t update_uid) {
+    pthread_mutex_lock(&g_klock);
+    for (KThread *t = g_threads; t; t = t->anext) {
+        if (t->started) {
+            pthread_mutex_unlock(&g_klock);
+            return TAS_SCHED_ORDER;
+        }
+    }
+    TasSchedResult result = tas_kernel_configure_locked(update_uid);
+    pthread_mutex_unlock(&g_klock);
+    return result;
+}
+
 void rt_unwind_point(void) {
     if (__builtin_expect(g_rt_unwind, 0) && t_cur) longjmp(t_cur->unwind, 1);
 }
@@ -185,10 +218,18 @@ static void *thread_main(void *arg) {
     KThread *t = arg;
     t_cur = t;
     crash_handler_install();
-    if (!setjmp(t->unwind)) guest_call(&t->cpu, t->entry);
+    if (!setjmp(t->unwind)) {
+        if (tas_kernel_enabled()) {
+            pthread_mutex_lock(&g_klock);
+            tas_kernel_enter_locked(t);
+            pthread_mutex_unlock(&g_klock);
+        }
+        guest_call(&t->cpu, t->entry);
+    }
     pthread_mutex_lock(&g_klock);
     t->finished = true;
     kernel_signal(&t->obj);
+    if (tas_kernel_enabled()) tas_kernel_exit_locked(t);
     pthread_mutex_unlock(&g_klock);
     t_cur = NULL;
     return NULL;
@@ -222,9 +263,13 @@ static void thread_start(KThread *t) {
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setstacksize(&attr, 256ull << 20);  // guest recursion runs on the host stack
+    pthread_mutex_lock(&g_klock);
+    if (tas_kernel_enabled()) tas_kernel_start_locked(t);
     t->started = true;
-    pthread_create(&t->host, &attr, thread_main, t);
+    pthread_mutex_unlock(&g_klock);
+    int error = pthread_create(&t->host, &attr, thread_main, t);
     pthread_attr_destroy(&attr);
+    if (error) FATAL("kernel: could not start thread (%d)\n", error);
 }
 
 KThread *kernel_create_main_thread(uint32_t entry, uint32_t stack_size, int prio) {
@@ -268,7 +313,7 @@ static void mutex_release(uint32_t addr) {
     KThread *next = NULL;
     int count = 0;
     for (KThread *t = g_waitlist; t; t = t->wnext) {
-        if (t->wait_kind == WAIT_MUTEX && t->wait_addr == addr) {
+        if (t->wait_kind == WAIT_MUTEX && t->wait_addr == addr && !tas_kernel_wait_expired_locked(t)) {
             if (!next || t->prio < next->prio) next = t;
             count++;
         }
@@ -291,7 +336,7 @@ static void waitlist_remove(KThread *t) {
 
 static uint32_t block_current(int64_t timeout_ns) {
     KThread *t = t_cur;
-    struct timespec ts;
+    KDeadline ts;
     if (timeout_ns >= 0) deadline(&ts, timeout_ns);
     waitlist_add(t);
     while (t->wait_kind != WAIT_NONE) {
@@ -357,7 +402,8 @@ static void svc_signal_process_wide_key(uint32_t key, int32_t count) {
         if (count > 0 && woken >= count) break;
         KThread *best = NULL;
         for (KThread *t = g_waitlist; t; t = t->wnext)
-            if (t->wait_kind == WAIT_CONDVAR && t->wait_addr == key && (!best || t->prio < best->prio)) best = t;
+            if (t->wait_kind == WAIT_CONDVAR && t->wait_addr == key && !tas_kernel_wait_expired_locked(t) &&
+                (!best || t->prio < best->prio)) best = t;
         if (!best) break;
         woken++;
         uint32_t m = best->wait_mutex;
@@ -371,7 +417,7 @@ static void svc_signal_process_wide_key(uint32_t key, int32_t count) {
         }
     }
     for (KThread *t = g_waitlist; t; t = t->wnext)
-        if (t->wait_kind == WAIT_CONDVAR && t->wait_addr == key) any_left = true;
+        if (t->wait_kind == WAIT_CONDVAR && t->wait_addr == key && !tas_kernel_wait_expired_locked(t)) any_left = true;
     if (!any_left) __atomic_store_n(u32p(key), 0, __ATOMIC_SEQ_CST);
     pthread_mutex_unlock(&g_klock);
 }
@@ -403,7 +449,7 @@ static int arbiter_wake(uint32_t addr, int32_t count) {
     int woken = 0;
     for (KThread *t = g_waitlist; t; t = t->wnext) {
         if (count > 0 && woken >= count) break;
-        if (t->wait_kind == WAIT_ARBITER && t->wait_addr == addr) {
+        if (t->wait_kind == WAIT_ARBITER && t->wait_addr == addr && !tas_kernel_wait_expired_locked(t)) {
             t->wait_kind = WAIT_NONE;
             t->wait_result = R_OK_;
             wake(t);
@@ -425,7 +471,7 @@ static uint32_t svc_signal_to_address(uint32_t addr, uint32_t type, int32_t valu
     } else if (type == ARB_SIGNAL_MOD_EQ) {
         int waiting = 0;
         for (KThread *t = g_waitlist; t; t = t->wnext)
-            if (t->wait_kind == WAIT_ARBITER && t->wait_addr == addr) waiting++;
+            if (t->wait_kind == WAIT_ARBITER && t->wait_addr == addr && !tas_kernel_wait_expired_locked(t)) waiting++;
         int32_t nv;
         if (count <= 0) nv = waiting > 0 ? value - 2 : value + 1;
         else nv = waiting == 0 ? value + 1 : (waiting <= count ? value - 1 : value);
@@ -441,7 +487,7 @@ static uint32_t svc_signal_to_address(uint32_t addr, uint32_t type, int32_t valu
 // ------------------------------------------------------------------ wait synchronization
 static uint32_t svc_wait_synchronization(uint32_t handles_ptr, int32_t count, int64_t timeout, int32_t *index) {
     pthread_mutex_lock(&g_klock);
-    struct timespec ts;
+    KDeadline ts;
     if (timeout > 0) deadline(&ts, timeout);
     KThread *t = t_cur;
     const uint32_t *hs = (const uint32_t *)G2H(handles_ptr);
@@ -494,7 +540,9 @@ static uint64_t get_info(uint32_t id0, uint32_t handle, uint64_t id1, uint32_t *
     case 8: return 0;                                    // debugger attached
     case 9: return 0;                                    // resource limit
     case 10: return 0;                                   // idle ticks
-    case 11: return ((uint64_t)arc4random() << 32) | arc4random();
+    case 11:
+        if (tas_kernel_enabled()) return tas_kernel_random_u64();
+        return ((uint64_t)arc4random() << 32) | arc4random();
     case 12: return MAIN_BASE;                           // address space
     case 13: return GUEST_SPACE - MAIN_BASE;
     case 14: return STACK_BASE;
@@ -514,6 +562,11 @@ static void svc_impl(Cpu *c, uint32_t imm, uint32_t pc);
 
 void rt_svc(Cpu *c, uint32_t imm, uint32_t pc) {
     rt_unwind_point();
+    if (tas_kernel_enabled()) {
+        pthread_mutex_lock(&g_klock);
+        tas_kernel_require_source_locked();
+        pthread_mutex_unlock(&g_klock);
+    }
     if (trace_svc < 0) trace_svc = getenv("MHGU_TRACE_SVC") != NULL;
     if (!trace_svc) {
         svc_impl(c, imm, pc);
@@ -582,6 +635,14 @@ static void svc_impl(Cpu *c, uint32_t imm, uint32_t pc) {
     case 0x0A: longjmp(t_cur->unwind, 1);  // ExitThread
     case 0x0B: {  // SleepThread(ns r0:r1)
         int64_t ns = (int64_t)(((uint64_t)r[1] << 32) | r[0]);
+        if (tas_kernel_enabled()) {
+            pthread_mutex_lock(&g_klock);
+            uint64_t start = tas_kernel_now_locked();
+            tas_kernel_sleep_locked(t_cur, ns > 0 ? (uint64_t)ns : 0);
+            g_blocked_ns += tas_kernel_blocked_ns_locked(start);
+            pthread_mutex_unlock(&g_klock);
+            break;
+        }
         if (ns <= 0) { sched_yield(); break; }
         uint64_t now = plat_now_ns();
         plat_sleep_until_ns(now + (uint64_t)ns);
