@@ -99,8 +99,8 @@ struct SDL_Window *ui_window(void);
 void ui_toggle_fullscreen(void);         // Alt+Enter: windowed <-> full screen
 extern volatile uint64_t g_present_count;  // frames the game presented (the renderer counts them)
 union SDL_Event;
-void host_input_event(const union SDL_Event *e);
-void host_input_update(void);            // recompute the controller state the game reads (each loop pass)
+void host_input_event(const union SDL_Event *e, bool tas_live);
+void host_input_update(bool tas_live);   // update live controls or publish a pending TAS packet
 
 // ---- helpers
 void guest_call(Cpu *c, uint32_t addr);   // call a guest function (saves / restores lr)

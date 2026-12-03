@@ -6,6 +6,11 @@
 // Left 12, Up 13, Right 14, Down 15. Sticks: -32767..32767, y up.
 enum { BTN_A, BTN_B, BTN_X, BTN_Y, BTN_LSTICK, BTN_RSTICK, BTN_L, BTN_R, BTN_ZL, BTN_ZR, BTN_PLUS, BTN_MINUS,
        BTN_LEFT, BTN_UP, BTN_RIGHT, BTN_DOWN };
+typedef struct {
+    uint64_t buttons;
+    int32_t sticks[4];  // lx, ly, rx, ry
+} InputPacket;
+
 void input_set(uint64_t buttons, int32_t lx, int32_t ly, int32_t rx, int32_t ry);
 void input_get(uint64_t *buttons, int32_t sticks[4]);  // the controller state the game sees
 // Rumble the game asks for (hid SendVibrationValues, runtime/services/misc.c): low / high frequency motor strength,

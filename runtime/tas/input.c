@@ -6,11 +6,6 @@
 #include "../rt.h"
 #include "input.h"
 
-typedef struct {
-    uint64_t buttons;
-    int32_t sticks[4];
-} InputPacket;
-
 static const InputPacket neutral;
 static InputPacket *packets;
 static uint32_t current;

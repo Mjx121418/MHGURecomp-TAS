@@ -8,6 +8,7 @@
 
 #include "config.h"
 #include "rt.h"
+#include "tas/boot.h"
 #include "tas/control.h"
 
 void backend_quit(void);  // (runtime/nvn: vulkan/device.c, backend_null.c)
@@ -107,14 +108,17 @@ void ui_toggle_fullscreen(void) {
     set_fullscreen(!(SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN));
 }
 
-static void tas_key(const SDL_Event *e) {
+static TasControlCommand tas_key(const SDL_Event *e) {
     if (e->type != SDL_EVENT_KEY_DOWN || e->key.repeat ||
-        (e->key.mod & (SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI))) return;
-    if (e->key.key == SDLK_P) tas_control_request(TAS_CONTROL_TOGGLE, 0);
-    else if (e->key.key == SDLK_N) tas_control_request(TAS_CONTROL_STEP, 1);
+        (e->key.mod & (SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI))) return TAS_CONTROL_NONE;
+    if (e->key.key == SDLK_P) return TAS_CONTROL_TOGGLE;
+    if (e->key.key == SDLK_N) return TAS_CONTROL_STEP;
+    return TAS_CONTROL_NONE;
 }
 
 int ui_run(bool host_input) {
+    bool interactive = tas_control_enabled();
+    bool live = tas_boot_live_input();
     for (;;) {
         SDL_Event e;
         if (SDL_WaitEventTimeout(&e, 4)) {
@@ -125,10 +129,16 @@ int ui_run(bool host_input) {
                     backend_quit();  // (before exit(): runtime/nvn/vulkan/device.c exit_handler says why)
                     exit(0);
                 }
-                if (host_input) host_input_event(&e);
-                else if (tas_control_enabled()) tas_key(&e);
+                TasControlCommand command = interactive ? tas_key(&e) : TAS_CONTROL_NONE;
+                if (command != TAS_CONTROL_NONE) {
+                    // Include any gameplay events processed just before this key.
+                    if (live) host_input_update(true);
+                    tas_control_request(command, command == TAS_CONTROL_STEP ? 1 : 0);
+                } else if (host_input || live) {
+                    host_input_event(&e, live);
+                }
             } while (SDL_PollEvent(&e));
         }
-        if (host_input) host_input_update();
+        if (host_input || live) host_input_update(live);
     }
 }

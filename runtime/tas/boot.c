@@ -51,6 +51,10 @@ bool tas_boot_configure(void) {
     return true;
 }
 
+bool tas_boot_live_input(void) {
+    return tas_control_enabled() && !probe.input_intervals;
+}
+
 static void check(TasSchedResult result, const char *operation) {
     if (result != TAS_SCHED_OK) FATAL("TAS boot: %s failed (%u)\n", operation, (unsigned)result);
 }
@@ -62,8 +66,13 @@ static uint64_t next_boundary(void) {
         check(tas_kernel_next(&dispatch), "dispatch");
         switch (dispatch.kind) {
         case TAS_DISPATCH_THREAD: break;
-        case TAS_DISPATCH_EVENT: check(tas_kernel_deliver(dispatch.id), "device event"); break;
-        case TAS_DISPATCH_PAUSED: return dispatch.tick;
+        case TAS_DISPATCH_EVENT:
+            tas_control_pace(dispatch.tick);
+            check(tas_kernel_deliver(dispatch.id), "device event");
+            break;
+        case TAS_DISPATCH_PAUSED:
+            tas_control_pace(dispatch.tick);
+            return dispatch.tick;
         case TAS_DISPATCH_DEADLOCK: FATAL("TAS boot: guest deadlock at tick %" PRIu64 "\n", dispatch.tick);
         default: FATAL("TAS boot: unexpected dispatch %u at tick %" PRIu64 "\n", dispatch.kind, dispatch.tick);
         }
@@ -81,6 +90,7 @@ static void *run_probe(void *unused) {
         check(tas_kernel_observe(tas_trace_observe), "attach replay observer");
     }
     bool interactive = tas_control_enabled();
+    bool live = tas_boot_live_input();
     if (interactive) LOG("[tas] P pause/resume, N single-step\n");
     probe.boot(probe.game_dir);
     uint64_t limit = probe.checkpoints ? probe.checkpoints : UINT64_MAX;
@@ -91,7 +101,9 @@ static void *run_probe(void *unused) {
         LOG("[tas] checkpoint %" PRIu64 " tick %" PRIu64 "\n", checkpoint, tick);
         if (trace_path) tas_trace_checkpoint(checkpoint, tick);
         if (interactive) {
-            if (!tas_control_advance(checkpoint, tick, limit)) break;
+            InputPacket input;
+            if (!tas_control_advance(checkpoint, tick, limit, live ? &input : NULL)) break;
+            if (live) input_set(input.buttons, input.sticks[0], input.sticks[1], input.sticks[2], input.sticks[3]);
         } else if (checkpoint == limit) break;
         if (probe.input_intervals) tas_input_select((uint32_t)(checkpoint - 1));
     }

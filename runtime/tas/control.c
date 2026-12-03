@@ -2,6 +2,7 @@
 #include <pthread.h>
 
 #include "../rt.h"
+#include "clock.h"
 #include "control.h"
 
 typedef enum { STARTING, PAUSED, RUNNING, STEPPING, FINISHED } ControlMode;
@@ -12,9 +13,17 @@ static pthread_cond_t changed = PTHREAD_COND_INITIALIZER;
 static ControlMode mode = STARTING;
 static TasControlCommand pending;
 static uint64_t step_frames, target;
+static InputPacket live_input, requested_input;
+static uint64_t run_start_tick, run_start_ns;
 
 void tas_control_enable(void) { enabled = true; }
 bool tas_control_enabled(void) { return enabled; }
+
+void tas_control_set_input(InputPacket input) {
+    pthread_mutex_lock(&lock);
+    live_input = input;
+    pthread_mutex_unlock(&lock);
+}
 
 bool tas_control_request(TasControlCommand command, uint64_t frames) {
     if (!enabled) return false;
@@ -31,6 +40,7 @@ bool tas_control_request(TasControlCommand command, uint64_t frames) {
             (command == TAS_CONTROL_RESUME || (command == TAS_CONTROL_STEP && frames)))) {
             pending = command;
             step_frames = frames;
+            requested_input = live_input;
             accepted = true;
         }
     }
@@ -44,7 +54,32 @@ static void pause_at(uint64_t checkpoint, uint64_t tick) {
     LOG("[tas] paused at checkpoint %" PRIu64 " tick %" PRIu64 "\n", checkpoint, tick);
 }
 
-bool tas_control_advance(uint64_t checkpoint, uint64_t tick, uint64_t limit) {
+void tas_control_pace(uint64_t tick) {
+    if (mode != RUNNING) return;
+
+    uint64_t elapsed;
+    if (!tas_ticks_to_ns(tick - run_start_tick, &elapsed) || elapsed > UINT64_MAX - run_start_ns)
+        FATAL("TAS control: host pacing deadline overflow\n");
+    uint64_t deadline = run_start_ns + elapsed;
+    uint64_t now = plat_now_ns();
+    const uint64_t frame_ns = 1000000000ull / 30;
+    while (now < deadline) {
+        pthread_mutex_lock(&lock);
+        bool stopping = pending == TAS_CONTROL_STOP || pending == TAS_CONTROL_PAUSE;
+        pthread_mutex_unlock(&lock);
+        if (stopping) return;
+        uint64_t wake = deadline - now > frame_ns ? now + frame_ns : deadline;
+        plat_sleep_until_ns(wake);
+        now = plat_now_ns();
+    }
+    // Rebase after a host stall so playback doesn't rush through the backlog.
+    if (now - deadline > frame_ns) {
+        run_start_tick = tick;
+        run_start_ns = now;
+    }
+}
+
+bool tas_control_advance(uint64_t checkpoint, uint64_t tick, uint64_t limit, InputPacket *input) {
     pthread_mutex_lock(&lock);
     if (mode == STARTING || (mode == STEPPING && checkpoint == target) || (mode != PAUSED && checkpoint == limit))
         pause_at(checkpoint, tick);
@@ -55,7 +90,8 @@ bool tas_control_advance(uint64_t checkpoint, uint64_t tick, uint64_t limit) {
             pthread_mutex_unlock(&lock);
             return false;
         }
-        switch (pending) {
+        TasControlCommand command = pending;
+        switch (command) {
         case TAS_CONTROL_STEP:
             if (step_frames > limit - checkpoint) LOG("[tas] step exceeds the remaining checkpoints\n");
             else {
@@ -71,6 +107,8 @@ bool tas_control_advance(uint64_t checkpoint, uint64_t tick, uint64_t limit) {
             if (checkpoint == limit) LOG("[tas] no more checkpoints\n");
             else {
                 mode = RUNNING;
+                run_start_tick = tick;
+                run_start_ns = plat_now_ns();
                 LOG("[tas] running from checkpoint %" PRIu64 "\n", checkpoint);
             }
             break;
@@ -78,6 +116,8 @@ bool tas_control_advance(uint64_t checkpoint, uint64_t tick, uint64_t limit) {
         }
         pending = TAS_CONTROL_NONE;
         if (mode != PAUSED) {
+            // Use the request's packet for each stepped frame and the first resumed frame.
+            if (input) *input = mode == STEPPING || command == TAS_CONTROL_RESUME ? requested_input : live_input;
             pthread_mutex_unlock(&lock);
             return true;
         }

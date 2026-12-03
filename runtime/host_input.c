@@ -25,6 +25,7 @@
 #include "hle/input.h"
 #include "overlay.h"
 #include "rt.h"
+#include "tas/control.h"
 #include "textinput.h"
 
 #define B(x) (1ull << (x))
@@ -328,9 +329,11 @@ static void pick_pad(void) {  // over every controller SDL sees now: MHGU_PAD pi
     SDL_free(ids);
 }
 
-void host_input_event(const SDL_Event *e) {
-    if (overlay_event(e)) return;  // (Forge's menu open: keyboard and mouse are its)
-    if (textinput_event(e)) return;  // (typing into a text entry: not controller buttons)
+void host_input_event(const SDL_Event *e, bool tas_live) {
+    if (!tas_live) {
+        if (overlay_event(e)) return;  // (Forge's menu open: keyboard and mouse are its)
+        if (textinput_event(e)) return;  // (typing into a text entry: not controller buttons)
+    }
     switch (e->type) {
     case SDL_EVENT_KEY_DOWN: case SDL_EVENT_KEY_UP:
         if (e->key.scancode < SDL_SCANCODE_COUNT) keys[e->key.scancode] = e->type == SDL_EVENT_KEY_DOWN;
@@ -455,18 +458,20 @@ static void rumble_update(void) {
     sent = v, sent_ns = now;
 }
 
-void host_input_update(void) {
-    if (nscript < 0) script_parse();
-    rumble_update();
-    control_poll();
-    textinput_update();
+void host_input_update(bool tas_live) {
+    static bool typing;
+    if (!tas_live) {
+        if (nscript < 0) script_parse();
+        rumble_update();
+        control_poll();
+        textinput_update();
+        if (textinput_active() != typing) {
+            typing = !typing;
+            memset(keys, 0, sizeof keys);  // (keys held when the entry opened are typing now, or released)
+        }
+    }
     uint64_t b = 0;
     int lx = 0, ly = 0, rx = 0, ry = 0;
-    static bool typing;
-    if (textinput_active() != typing) {
-        typing = !typing;
-        memset(keys, 0, sizeof keys);  // (keys held when the entry opened are typing now, or released)
-    }
 
     for (unsigned i = 0; i < sizeof key_buttons / sizeof *key_buttons; i++)
         if (keys[key_buttons[i].sc]) b |= B(key_buttons[i].btn);
@@ -537,6 +542,12 @@ void host_input_update(void) {
     } else {
         static bool scanned;  // (controllers present at startup send no ADDED event to a loop that started after them)
         if (!scanned) scanned = true, pick_pad();
+    }
+
+    if (tas_live) {
+        InputPacket input = {b, {clamp_axis(lx), clamp_axis(ly), clamp_axis(rx), clamp_axis(ry)}};
+        tas_control_set_input(input);
+        return;
     }
 
     uint64_t frame = g_present_count;

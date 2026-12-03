@@ -326,9 +326,14 @@ With the game window focused, use these shortcuts after the first pause.
 | **P** | Resume from a pause or request a pause at the next frame-limiter checkpoint. |
 | **N** | Advance one frame-limiter interval from a pause. From checkpoint 1, this reaches checkpoint 2. |
 
-Add `MHGU_TAS_INPUT_SCRIPT` to step through a movie. At the movie or checkpoint limit, the
-game stays paused until you close the window. A window close ends the session at a frame
-checkpoint. With interactive mode alone, the session uses neutral game input.
+Use the regular keyboard, mouse, or gamepad controls for gameplay. While paused, hold the
+desired controls and press **N** to apply them for the next frame interval. Continuous
+interactive play follows the game's virtual clock, including its 30 Hz and 60 Hz intervals.
+TAS samples live controls once per frame interval.
+
+Add `MHGU_TAS_INPUT_SCRIPT` to step through a movie using its recorded controller input.
+At the movie or checkpoint limit, the game stays paused until you close the window. A window
+close ends the session at a frame checkpoint.
 
 ## Repository layout
 
