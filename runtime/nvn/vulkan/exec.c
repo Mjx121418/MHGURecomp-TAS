@@ -530,7 +530,7 @@ static void set_state(_Atomic int *state, int v, uint64_t t_req) {
 // first frame instead of a few frames later, and a slow (uncached) build costs at most the budget once per frame.
 static int64_t wait_budget_ns;
 static uint64_t wait_frame = ~0ull;
-static bool await_build(_Atomic int *state, void *job) {
+static bool await_build(_Atomic int *state, void *job, int64_t min_wait_ns) {
     int s = atomic_load(state);
     if (s) return s == 1;
     promote(&translate_q, job);
@@ -544,8 +544,9 @@ static bool await_build(_Atomic int *state, void *job) {
     }
     uint64_t f = vk_frame_counter();
     if (f != wait_frame) wait_frame = f, wait_budget_ns = budget;
-    if (wait_budget_ns <= 0) return false;
-    uint64_t t0 = plat_now_ns(), deadline = t0 + (uint64_t)wait_budget_ns;
+    int64_t allowed = wait_budget_ns > min_wait_ns ? wait_budget_ns : min_wait_ns;
+    if (allowed <= 0) return false;
+    uint64_t t0 = plat_now_ns(), deadline = t0 + (uint64_t)allowed;
     struct timespec rt;
     clock_gettime(CLOCK_REALTIME, &rt);  // (the condition variable's clock)
     int64_t rt_off = (int64_t)rt.tv_sec * 1000000000ll + rt.tv_nsec - (int64_t)t0;
@@ -2230,7 +2231,7 @@ static void dispatch_compute(uint32_t gx, uint32_t gy, uint32_t gz) {
     if (!st.program || !gx || !gy || !gz) return;
     CsProg *cp = compute_program(st.program);
     if (!cp) { stat_skipped++; return; }
-    if (!await_build(&cp->p.state, cp)) { skip_draw(&stat_skip_pipe); return; }
+    if (!await_build(&cp->p.state, cp, 0)) { skip_draw(&stat_skip_pipe); return; }
     vk_end_pass();
     st.rt_dirty = true;
     VkCommandBuffer cb = vk_cmd();
@@ -2280,6 +2281,22 @@ static uint64_t prog_fs_hash(Prog *p) {
     return p->chash[1];
 }
 
+// NV12 movie draws sample full-size R8 luma and half-size RG8 chroma. The game
+// rotates between texture pairs, so check each pair for writes from its first draw.
+static bool mark_movie_planes(Prog *pr) {
+    NvnTexture *y = NULL, *uv = NULL;
+    for (int i = 0; i < pr->fi->ntex; i++) {
+        NvnTexture *t = shader_texture_object(1, &pr->fi->tex[i]);
+        if (t && t->format == 0x1) y = t;
+        else if (t && t->format == 0xd) uv = t;
+    }
+    if (!y || !uv || !y->height || uv->width * 2 != y->width || uv->height * 2 != y->height)
+        return false;
+    renderer_mark_dynamic(y);
+    renderer_mark_dynamic(uv);
+    return true;
+}
+
 static void draw(CmdRec *r, bool indexed) {
     if (!st.program) { stat_skipped++; return; }
     ShaderKey vkey = {0}, fkey = {0};
@@ -2291,12 +2308,13 @@ static void draw(CmdRec *r, bool indexed) {
     if (st.color_state[2] >= 1 && st.color_state[2] <= 7) fkey.alpha_func = st.color_state[2];  // (NVN alpha test)
     Prog *pr = get_program(st.program, &vkey, &fkey);
     if (!pr) { stat_skipped++; return; }
-    if (!await_build(&pr->state, pr)) { skip_draw(&stat_skip_prog); return; }
+    if (!await_build(&pr->state, pr, 0)) { skip_draw(&stat_skip_prog); return; }
     uint32_t mode = (uint32_t)r->x[0];
     VkPrimitiveTopology topo;
     bool native = topology(mode, &topo);
     if (!native && mode != 6 && mode != 7 && mode != 9) { stat_skipped++; return; }
 
+    bool movie = mark_movie_planes(pr);
     resolve_feedback(pr);
     if (st.rt.depth && st.ds[0] && st.ds[1]) snapshots_invalidate(st.rt.depth);
     for (int i = 0; i < st.rt.ncolor; i++)
@@ -2380,7 +2398,9 @@ static void draw(CmdRec *r, bool indexed) {
         pipecache_store(pp);
         run_job(build_pipeline, pp);
     }
-    if (!await_build(&pp->state, pp)) { skip_draw(&stat_skip_pipe); return; }
+    // A skipped movie draw exposes the black clear. Give a cold pipeline time
+    // to finish so the preceding picture stays visible during compilation.
+    if (!await_build(&pp->state, pp, movie ? 2000000000ll : 0)) { skip_draw(&stat_skip_pipe); return; }
     if (ss_need(SS_PIPE, ss.pipe == pp->pipe)) { ss.pipe = pp->pipe; vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pp->pipe); }
 
     // ---- dynamic state
