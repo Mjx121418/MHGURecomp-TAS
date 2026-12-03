@@ -335,6 +335,14 @@ Add `MHGU_TAS_INPUT_SCRIPT` to step through a movie using its recorded controlle
 At the movie or checkpoint limit, the game stays paused until you close the window. A window
 close ends the session at a frame checkpoint.
 
+#### Record live input
+
+Add `MHGU_TAS_RECORD_INPUT=/path/to/new-input.bin` to the live interactive launch above.
+Close the window to finalize the movie after at least one frame interval. To replay it, use
+`MHGU_TAS_INPUT_SCRIPT=/path/to/new-input.bin` with a fresh copy of the same starting save
+and the same TAS settings. Each movie packet contains the buttons and stick positions applied
+for one frame interval, including intervals advanced with **N**.
+
 ## Repository layout
 
 | Folder | What's in it |

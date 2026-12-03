@@ -21,13 +21,19 @@ static struct {
 
 bool tas_boot_configure(void) {
     const char *script = getenv("MHGU_TAS_INPUT_SCRIPT");
-    if (script) probe.input_intervals = tas_input_load(script);
+    const char *record = getenv("MHGU_TAS_RECORD_INPUT");
     const char *value = getenv("MHGU_TAS_BOOT_CHECKPOINTS");
     const char *interactive = getenv("MHGU_TAS_INTERACTIVE");
     if (interactive && strcmp(interactive, "0")) {
         if (strcmp(interactive, "1")) FATAL("MHGU_TAS_INTERACTIVE must be 0 or 1\n");
         tas_control_enable();
     }
+    if (record) {
+        if (!tas_control_enabled() || script)
+            FATAL("MHGU_TAS_RECORD_INPUT requires MHGU_TAS_INTERACTIVE=1 with live input\n");
+        tas_input_begin_recording(record);
+    }
+    if (script) probe.input_intervals = tas_input_load(script);
     if (!value && !script && !tas_control_enabled()) return false;
     const char *epoch = getenv("MHGU_TAS_UNIX_EPOCH");
     if (epoch) {
@@ -103,10 +109,11 @@ static void *run_probe(void *unused) {
         if (interactive) {
             InputPacket input;
             if (!tas_control_advance(checkpoint, tick, limit, live ? &input : NULL)) break;
-            if (live) input_set(input.buttons, input.sticks[0], input.sticks[1], input.sticks[2], input.sticks[3]);
+            if (live) tas_input_latch_live(&input);
         } else if (checkpoint == limit) break;
         if (probe.input_intervals) tas_input_select((uint32_t)(checkpoint - 1));
     }
+    tas_input_finish_recording();
     tas_input_report();
     if (trace_path) tas_trace_close(checkpoint);
     if (interactive) tas_control_finish();
