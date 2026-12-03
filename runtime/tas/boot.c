@@ -1,10 +1,12 @@
 #include <errno.h>
 #include <inttypes.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include <SDL3/SDL.h>
 
 #include "boot.h"
+#include "control.h"
 #include "input.h"
 #include "kernel.h"
 #include "trace.h"
@@ -17,11 +19,16 @@ static struct {
     int64_t unix_epoch;
 } probe = {.unix_epoch = TAS_DEFAULT_UNIX_EPOCH};
 
-uint64_t tas_boot_checkpoints(void) {
+bool tas_boot_configure(void) {
     const char *script = getenv("MHGU_TAS_INPUT_SCRIPT");
     if (script) probe.input_intervals = tas_input_load(script);
     const char *value = getenv("MHGU_TAS_BOOT_CHECKPOINTS");
-    if (!value && !script) return 0;
+    const char *interactive = getenv("MHGU_TAS_INTERACTIVE");
+    if (interactive && strcmp(interactive, "0")) {
+        if (strcmp(interactive, "1")) FATAL("MHGU_TAS_INTERACTIVE must be 0 or 1\n");
+        tas_control_enable();
+    }
+    if (!value && !script && !tas_control_enabled()) return false;
     const char *epoch = getenv("MHGU_TAS_UNIX_EPOCH");
     if (epoch) {
         errno = 0;
@@ -31,16 +38,17 @@ uint64_t tas_boot_checkpoints(void) {
             FATAL("MHGU_TAS_UNIX_EPOCH must be Unix seconds in [0, %" PRId64 "]\n", TAS_MAX_UNIX_EPOCH);
         probe.unix_epoch = (int64_t)seconds;
     }
-    uint64_t script_checkpoints = (uint64_t)probe.input_intervals + 1;
-    if (!value) return script_checkpoints;
+    probe.checkpoints = script ? (uint64_t)probe.input_intervals + 1 : 0;
+    if (!value) return true;
     errno = 0;
     char *end;
     uint64_t count = strtoull(value, &end, 10);
     if (errno || *value < '0' || *value > '9' || *end || !count)
         FATAL("MHGU_TAS_BOOT_CHECKPOINTS must be a positive checkpoint count\n");
-    if (script && count > script_checkpoints)
-        FATAL("TAS input: script supplies at most %" PRIu64 " checkpoints\n", script_checkpoints);
-    return count;
+    if (script && count > probe.checkpoints)
+        FATAL("TAS input: script supplies at most %" PRIu64 " checkpoints\n", probe.checkpoints);
+    probe.checkpoints = count;
+    return true;
 }
 
 static void check(TasSchedResult result, const char *operation) {
@@ -72,25 +80,33 @@ static void *run_probe(void *unused) {
         tas_trace_open(trace_path, probe.unix_epoch, probe.checkpoints);
         check(tas_kernel_observe(tas_trace_observe), "attach replay observer");
     }
+    bool interactive = tas_control_enabled();
+    if (interactive) LOG("[tas] P pause/resume, N single-step\n");
     probe.boot(probe.game_dir);
-    for (uint64_t i = 0; i < probe.checkpoints; i++) {
+    uint64_t limit = probe.checkpoints ? probe.checkpoints : UINT64_MAX;
+    uint64_t checkpoint = 0;
+    for (;;) {
         uint64_t tick = next_boundary();
-        LOG("[tas] checkpoint %" PRIu64 " tick %" PRIu64 "\n", i + 1, tick);
-        if (trace_path) tas_trace_checkpoint(i + 1, tick);
-        if (probe.input_intervals && i + 1 < probe.checkpoints) tas_input_select((uint32_t)i);
+        checkpoint++;
+        LOG("[tas] checkpoint %" PRIu64 " tick %" PRIu64 "\n", checkpoint, tick);
+        if (trace_path) tas_trace_checkpoint(checkpoint, tick);
+        if (interactive) {
+            if (!tas_control_advance(checkpoint, tick, limit)) break;
+        } else if (checkpoint == limit) break;
+        if (probe.input_intervals) tas_input_select((uint32_t)(checkpoint - 1));
     }
     tas_input_report();
-    if (trace_path) tas_trace_close(probe.checkpoints);
+    if (trace_path) tas_trace_close(checkpoint);
+    if (interactive) tas_control_finish();
     // The controller has stopped dispatching. The SDL main thread owns shutdown.
     SDL_Event quit = {.type = SDL_EVENT_QUIT};
     if (!SDL_PushEvent(&quit)) FATAL("TAS boot: could not signal completion: %s\n", SDL_GetError());
     return NULL;
 }
 
-void tas_boot_start(void (*boot)(const char *), const char *game_dir, uint64_t checkpoints) {
+void tas_boot_start(void (*boot)(const char *), const char *game_dir) {
     probe.boot = boot;
     probe.game_dir = game_dir;
-    probe.checkpoints = checkpoints;
     pthread_t thread;
     int error = pthread_create(&thread, NULL, run_probe, NULL);
     if (error) FATAL("TAS boot: could not start controller (%d)\n", error);

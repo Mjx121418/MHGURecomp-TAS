@@ -122,9 +122,9 @@ int main(int argc, char **argv) {
     }
     { void fnprof_init(void); fnprof_init(); }
     crash_handler_install();
-    uint64_t checkpoints = tas_boot_checkpoints();
+    bool controlled = tas_boot_configure();
     ui_init();
-    if (checkpoints) tas_boot_start(boot, g_game_dir, checkpoints);
+    if (controlled) tas_boot_start(boot, g_game_dir);
     else boot(g_game_dir);
-    return ui_run(!checkpoints);
+    return ui_run(!controlled);
 }

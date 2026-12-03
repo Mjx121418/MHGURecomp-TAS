@@ -8,6 +8,7 @@
 
 #include "config.h"
 #include "rt.h"
+#include "tas/control.h"
 
 void backend_quit(void);  // (runtime/nvn: vulkan/device.c, backend_null.c)
 
@@ -106,17 +107,26 @@ void ui_toggle_fullscreen(void) {
     set_fullscreen(!(SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN));
 }
 
+static void tas_key(const SDL_Event *e) {
+    if (e->type != SDL_EVENT_KEY_DOWN || e->key.repeat ||
+        (e->key.mod & (SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI))) return;
+    if (e->key.key == SDLK_P) tas_control_request(TAS_CONTROL_TOGGLE, 0);
+    else if (e->key.key == SDLK_N) tas_control_request(TAS_CONTROL_STEP, 1);
+}
+
 int ui_run(bool host_input) {
     for (;;) {
         SDL_Event e;
         if (SDL_WaitEventTimeout(&e, 4)) {
             do {
                 if (e.type == SDL_EVENT_QUIT) {
+                    if (tas_control_request(TAS_CONTROL_STOP, 0)) continue;
                     LOG("window closed\n");
                     backend_quit();  // (before exit(): runtime/nvn/vulkan/device.c exit_handler says why)
                     exit(0);
                 }
                 if (host_input) host_input_event(&e);
+                else if (tas_control_enabled()) tas_key(&e);
             } while (SDL_PollEvent(&e));
         }
         if (host_input) host_input_update();

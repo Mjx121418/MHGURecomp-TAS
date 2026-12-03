@@ -306,6 +306,30 @@ conditions, runtime logs, `manifest.json`, and `result.json` stay in the new out
 The manifest fingerprints the executable, game library, exefs, and romfs. A full run reads
 the complete dump once to hash it. Use `--checkpoints 701` to run just the opening prefix.
 
+#### Pause and step a TAS session
+
+Set `MHGU_TAS_INTERACTIVE=1` to open the game window and pause at checkpoint 1. Start from
+the repository root with a copy of a starting save. This example uses the archived
+qualification save.
+
+```bash
+make -j2 build/mhgurecomp build/mhgugame.dylib
+session="$(mktemp -d "$PWD/run/tas-control.XXXXXX")"
+cp -R run/tas-native-qualification/initial-save "$session/save"
+MHGU_TAS_INTERACTIVE=1 MHGU_SAVE_DIR="$session/save" ./build/mhgurecomp
+```
+
+With the game window focused, use these shortcuts after the first pause.
+
+| Key | Action |
+| --- | --- |
+| **P** | Resume from a pause or request a pause at the next frame-limiter checkpoint. |
+| **N** | Advance one frame-limiter interval from a pause. From checkpoint 1, this reaches checkpoint 2. |
+
+Add `MHGU_TAS_INPUT_SCRIPT` to step through a movie. At the movie or checkpoint limit, the
+game stays paused until you close the window. A window close ends the session at a frame
+checkpoint. With interactive mode alone, the session uses neutral game input.
+
 ## Repository layout
 
 | Folder | What's in it |
