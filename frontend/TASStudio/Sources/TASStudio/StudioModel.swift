@@ -23,6 +23,7 @@ final class StudioModel: ObservableObject {
     @Published private(set) var preview: CGImage?
     @Published private(set) var previewNumber: UInt64 = 0
     @Published private(set) var active = false
+    @Published private(set) var transferringState = false
     @Published private(set) var input = ControllerInput()
     @Published private(set) var latchedButtons: UInt16 = 0
     @Published private(set) var stickValues = [0, 0, 0, 0]
@@ -35,6 +36,8 @@ final class StudioModel: ObservableObject {
     private var lastSent = ControllerInput()
     private var pad = ControllerInput()
     private var openedInitial = false
+
+    var canUseSavestates: Bool { session?.canUseSavestates == true && !transferringState }
 
     func openInitialPath() {
         guard !openedInitial else { return }
@@ -78,6 +81,7 @@ final class StudioModel: ObservableObject {
     private func receive(_ event: LocalSession.Event) {
         switch event {
         case let .state(state):
+            if session == nil && state.canUseSavestates { adoptInput(from: state) }
             session = state
             if message == "Starting the game…" { message = nil }
         case let .frame(frame):
@@ -107,7 +111,7 @@ final class StudioModel: ObservableObject {
     }
 
     func playPause() {
-        guard let session, !session.pending else { return }
+        guard !transferringState, let session, !session.pending else { return }
         if session.canAdvance {
             updateInput()
             driver.send { try $0.resume() }
@@ -117,7 +121,7 @@ final class StudioModel: ObservableObject {
     }
 
     func step(_ count: UInt32) {
-        guard let session, session.canAdvance, count > 0 else { return }
+        guard !transferringState, let session, session.canAdvance, count > 0 else { return }
         if session.limit > 0, UInt64(count) > session.limit - session.checkpoint {
             message = "Only \(session.limit - session.checkpoint) intervals remain."
             hasError = true
@@ -128,6 +132,54 @@ final class StudioModel: ObservableObject {
     }
 
     func stop(completion: (() -> Void)? = nil) { driver.stop(completion: completion) }
+
+    func saveState() {
+        guard canUseSavestates else { return }
+        let panel = NSSavePanel()
+        panel.title = "Save TAS State"
+        panel.nameFieldStringValue = "Checkpoint \(session?.checkpoint ?? 0).mhgu-state"
+        panel.prompt = "Save State"
+        if panel.runModal() == .OK, let url = panel.url { transferState(at: url, loading: false) }
+    }
+
+    func loadState() {
+        guard canUseSavestates else { return }
+        let panel = NSOpenPanel()
+        panel.title = "Load TAS State"
+        panel.prompt = "Load State"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        if panel.runModal() == .OK, let url = panel.url { transferState(at: url, loading: true) }
+    }
+
+    private func transferState(at url: URL, loading: Bool) {
+        guard canUseSavestates else { return }
+        transferringState = true
+        hasError = false
+        message = loading ? "Loading state…" : "Saving state…"
+        driver.transferState(at: url, loading: loading) { [weak self] result in
+            guard let self else { return }
+            self.transferringState = false
+            guard case let .success(restored) = result else { return }
+            if let restored {
+                self.session = restored
+                self.preview = nil
+                self.previewNumber = 0
+                self.adoptInput(from: restored)
+            }
+            self.message = loading ? "Loaded \(url.lastPathComponent)." : "Saved \(url.lastPathComponent)."
+        }
+    }
+
+    private func adoptInput(from state: SessionState) {
+        guard state.sticks.count == 4 else { return }
+        keys.removeAll()
+        pad = ControllerInput()
+        latchedButtons = state.buttons
+        stickValues = state.sticks.map(Int.init)
+        input = ControllerInput(buttons: state.buttons, sticks: state.sticks)
+        lastSent = input
+    }
 
     func exportMovie() {
         guard session?.canExport == true, session?.mode == .paused, session?.pending == false else { return }
@@ -242,7 +294,7 @@ final class StudioModel: ObservableObject {
         }
         let packet = ControllerInput(buttons: buttons, sticks: sticks)
         if input != packet { input = packet }
-        guard session?.live == true, packet != lastSent else { return }
+        guard !transferringState, session?.live == true, packet != lastSent else { return }
         lastSent = packet
         driver.send { try $0.setInput(packet) }
     }

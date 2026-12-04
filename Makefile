@@ -22,6 +22,8 @@ CC       := clang
 CXX      := clang++
 ifeq ($(PLATFORM)-$(shell uname -m),darwin-arm64)
 GENARCH  ?= -mcpu=apple-m1    # Apple Silicon
+else ifeq ($(PLATFORM)-$(shell uname -m),linux-aarch64)
+GENARCH  ?= -march=armv8-a
 else
 GENARCH  ?= -march=x86-64-v3  # AVX2 + FMA (Haswell or newer)
 endif
@@ -62,7 +64,8 @@ else
 EXE      := $(B)/mhgurecomp
 OSFLAGS  :=
 GENFLAGS += -fPIC
-LDFLAGS  := -fuse-ld=lld -rdynamic -lSDL3 -lavformat -lavcodec -lavutil -lvulkan -lshaderc_shared -lpthread -ldl -lm
+SHADERC_LIBS ?= $(shell pkg-config --libs shaderc 2>/dev/null || printf '%s' -lshaderc_shared)
+LDFLAGS  := -fuse-ld=lld -rdynamic -lSDL3 -lavformat -lavcodec -lavutil -lvulkan $(SHADERC_LIBS) -lpthread -ldl -lm
 GAMELIB  := $(B)/mhgugame.so
 GAMELIB_LDFLAGS := -shared -fuse-ld=lld
 endif

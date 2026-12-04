@@ -2,6 +2,11 @@ import Foundation
 import TASRuntime
 import XCTest
 @testable import TASWire
+#if canImport(Darwin)
+import Darwin
+#else
+import Glibc
+#endif
 
 final class ProtocolTests: XCTestCase {
     func testInputPacket() throws {
@@ -36,8 +41,63 @@ final class ProtocolTests: XCTestCase {
             """.utf8)
         let state = try JSONDecoder().decode(SessionState.self, from: data)
         XCTAssertTrue(state.canAdvance)
+        XCTAssertFalse(state.canUseSavestates)
         XCTAssertEqual(state.inspection?.questNumber, 425)
         XCTAssertEqual(state.inspection?.enemies?[1]?.hpBits, 1350)
+
+        var vm = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        vm["supportsSavestates"] = true
+        let vmState = try JSONDecoder().decode(SessionState.self, from: JSONSerialization.data(withJSONObject: vm))
+        XCTAssertTrue(vmState.canUseSavestates)
+        vm["pending"] = true
+        let busyState = try JSONDecoder().decode(SessionState.self, from: JSONSerialization.data(withJSONObject: vm))
+        XCTAssertFalse(busyState.canUseSavestates)
+    }
+
+    func testSavestateKeepsLongerReplyTimeout() throws {
+        let listener = try TASListener()
+        let token = "01234567890123456789012345678901"
+        #if canImport(Darwin)
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        #else
+        let fd = socket(AF_INET, Int32(SOCK_STREAM.rawValue), 0)
+        #endif
+        guard fd >= 0 else { return XCTFail("Could not open the fixture socket") }
+        let peer = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        var address = sockaddr_in()
+        #if canImport(Darwin)
+        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        #endif
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_port = listener.port.bigEndian
+        address.sin_addr.s_addr = in_addr_t(INADDR_LOOPBACK).bigEndian
+        let connected = withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard connected == 0 else { return XCTFail("Could not connect the fixture socket") }
+        try peer.write(contentsOf: Data("MHGUTAS1-UI\(token)".utf8))
+        let client = try listener.accept(token: token, replyTimeout: 15)
+        let slot = URL(fileURLWithPath: "/tmp/sample.mhgu-state")
+        let replied = expectation(description: "Fixture sends delayed acknowledgement")
+        DispatchQueue.global().async {
+            defer { replied.fulfill() }
+            do {
+                let save = peer.readData(ofLength: 5 + slot.path.utf8.count)
+                XCTAssertEqual(save.first, 9)
+                try peer.write(contentsOf: Data([0x80, 0, 0, 0, 0]))
+                XCTAssertEqual(peer.readData(ofLength: 5), Data([3, 0, 0, 0, 0]))
+                try peer.write(contentsOf: Data([0x80, 0]))
+                Thread.sleep(forTimeInterval: 4.5)
+                try peer.write(contentsOf: Data([0, 0, 0]))
+            } catch {
+                XCTFail(error.localizedDescription)
+            }
+        }
+        try client.saveState(to: slot)
+        try client.pause()
+        wait(for: [replied], timeout: 1)
     }
 
     @MainActor

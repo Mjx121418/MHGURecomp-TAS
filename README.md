@@ -381,6 +381,89 @@ the one containing `save_0`. The tests copy that directory before launching the 
 The macOS acceptance test opens the SwiftUI window, receives a game preview, steps
 the game, exports an input movie, and resumes and pauses the same session.
 
+#### Apple Virtualization backend
+
+On Apple Silicon with macOS 14 or later, TAS Studio can launch the ARM64 Linux
+runtime with Lavapipe through Apple’s Virtualization framework. The launcher
+uses the same controller, preview, inspector, and recording features as a native
+session. The guest defaults to four vCPUs when available, with one Lavapipe worker
+per vCPU. The game renders at 480×270 in the guest. The renderer uses a 256×768
+physical shadow atlas and copies the scene through the FXAA pass. Fresh sessions
+compile shaders as draws need them, with ahead-of-time shader warming disabled.
+Resume and counted steps wait for the shaders and pipelines each draw or
+dispatch needs. A first-use compile can take extra wall time.
+
+On ARM64 Linux, install the native build dependencies, SDL 3.4 or later,
+Lavapipe, and `e2fsprogs`. From the repository root, set `game` to your v1.4.0
+dump and `icd` to the Lavapipe manifest for your build. Generate the game code
+and package the runtime disk.
+
+```sh
+game=../MHGURecomp/build/data
+icd=/usr/share/vulkan/icd.d/lvp_icd.json
+python3 tools/gen.py sdk "$game/exefs/sdk" 0x02400000 generated/sdk --hle runtime/hle/hle_symbols.txt
+python3 tools/gen.py main "$game/exefs/main" 0x00200000 generated/main
+make -j2 B=build/virtualization O=obj/virtualization \
+  build/virtualization/mhgurecomp build/virtualization/mhgugame.so
+python3 tools/virtualization/build-images.py runtime build/virtualization/runtime-270p-recording.img \
+  --build build/virtualization --vulkan-manifest "$icd"
+```
+
+Reuse the kernel `Image` and read-only `full-game/assets.img` from the existing
+`MHGURecomp` or `MHGURecomp-vm` Virtualization work. The kernel needs built-in
+virtio PCI, block, console, and vsock drivers, ext4, and devtmpfs. If you need
+an assets disk, create one from your dump on Linux with
+`python3 tools/virtualization/build-images.py assets build/virtualization/assets.img --game "$game"`.
+
+On the Mac, make the three images available, then build and sign the launcher
+from the repository root. Adjust the paths if your images are elsewhere.
+
+```sh
+mkdir -p build/virtualization
+launcher="$PWD/build/virtualization/mhgu-vz"
+xcrun swiftc -parse-as-library -swift-version 5 -target arm64-apple-macos14.0 \
+  -framework Virtualization tools/virtualization/Wire.swift tools/virtualization/VMHost.swift -o "$launcher"
+codesign --force --sign - --entitlements tools/virtualization/virtualization.entitlements "$launcher"
+export MHGU_TAS_VZ_KERNEL="$PWD/../MHGURecomp/build/tas-vm/Image"
+export MHGU_TAS_VZ_ASSETS="$PWD/../MHGURecomp/build/tas-vm/full-game/assets.img"
+export MHGU_TAS_VZ_RUNTIME="$PWD/build/virtualization/runtime-270p-recording.img"
+export MHGU_TAS_FRONTEND_CONNECT_TIMEOUT=120
+swift run --package-path frontend/TASStudio TASStudio "$launcher"
+```
+
+To select a regular game save for a fresh boot, point `MHGU_TAS_VZ_SAVE_DIR` to
+the directory containing `save_0/system` and, if available, `save_0/system_backup`.
+Reuse the same runtime image when switching saves.
+
+```sh
+MHGU_TAS_VZ_SAVE_DIR="/absolute/path/to/save" \
+  swift run --package-path frontend/TASStudio TASStudio "$launcher"
+```
+
+TAS Studio's launcher copies the files into guest RAM before gameplay starts.
+In-game saves update the guest copy. Use a VM savestate to keep it across
+launches. The runtime packer's `--starting-save` option can still supply a
+default when `MHGU_TAS_VZ_SAVE_DIR` is unset.
+
+Set `MHGU_TAS_VZ_CPUS` and `MHGU_TAS_VZ_MEMORY_MB` when starting a fresh VM to
+change its vCPU count and memory. The default memory is 4096 MiB. Pause at a
+checkpoint to use **Save State** or **Load State**. Each slot is a directory
+containing the machine snapshot and its configuration. Restore on the same Mac
+and keep the original images at their saved paths. Set `MHGU_TAS_VZ_LOAD` to a
+slot directory to open it in a fresh launcher process. An in-session load keeps
+the current VM paused while it validates the replacement, so allow memory for
+both during restore. A slot saved with shader warming in progress restores that
+work. To record with warming disabled, start a fresh session with the updated
+launcher and save a new slot.
+
+With Python 3.10 or later and the same image environment, the verifier saves one
+slot and replays a fixed input sequence. It then checks the checkpoint state,
+preview hashes, and recorded movie after an in-session and a fresh-process load.
+
+```sh
+python3 tools/virtualization/verify-savestate.py "$launcher" --warmup 60 --frames 12
+```
+
 ## Repository layout
 
 | Folder | What's in it |

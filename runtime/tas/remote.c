@@ -11,7 +11,12 @@
 #include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <linux/vm_sockets.h>
+#include <sys/stat.h>
+#endif
 
+#include "../nvn/nvn.h"
 #include "boot.h"
 #include "control.h"
 #include "input.h"
@@ -19,11 +24,13 @@
 
 // See docs/TAS-FRONTEND-PROTOCOL.md. One socket worker owns all transport I/O.
 enum { CMD_STATE = 1, CMD_FRAME, CMD_PAUSE, CMD_RESUME, CMD_STEP, CMD_INPUT, CMD_EXPORT, CMD_STOP };
+enum { CMD_SNAPSHOT_READY = 11, CMD_STARTING_SAVE = 12, VM_PORT = 4053 };
 enum { REPLY_OK = 0x80, REPLY_ERROR, REPLY_STATE, REPLY_FRAME, REPLY_MOVIE };
 enum { FRAME_HEADER = 17, FRAME_WIDTH = 960, FRAME_MAX_BYTES = 32 << 20, CHECKPOINT_MAX_BYTES = 8192 };
+enum { VM_WRITE_CHUNK = 16 << 10 };
 static const char wire_magic[] = "MHGUTAS1-UI";
 
-static bool enabled, live;
+static bool enabled, live, vm_transport;
 static char token[32];
 static pthread_mutex_t snapshots = PTHREAD_MUTEX_INITIALIZER;
 static char checkpoint_json[CHECKPOINT_MAX_BYTES] = "null";
@@ -34,6 +41,7 @@ static struct {
 } frame;
 
 bool tas_remote_enabled(void) { return enabled; }
+bool tas_remote_is_vm(void) { return vm_transport; }
 
 void tas_remote_checkpoint(uint64_t index, uint64_t tick) {
     if (!enabled) return;
@@ -83,6 +91,16 @@ bool tas_remote_frame_due(void) {
     if (!next_capture || now >= next_capture + interval) next_capture = now;
     next_capture += interval;
     return true;
+}
+
+bool tas_remote_wait_for_frame(void) {
+    return vm_transport && !strcmp(tas_control_status().mode, "stepping");
+}
+
+bool tas_remote_wait_for_shader_build(void) {
+    if (!vm_transport) return false;
+    const char *mode = tas_control_status().mode;
+    return !strcmp(mode, "running") || !strcmp(mode, "stepping");
 }
 
 void tas_remote_publish_frame(uint64_t number, uint32_t width, uint32_t height,
@@ -135,7 +153,9 @@ static bool send_exact(int socket_fd, const void *data, size_t size) {
     const int flags = 0;
 #endif
     while (size) {
-        ssize_t n = send(socket_fd, bytes, size, flags);
+        // Keep large preview replies within the virtio socket transport's packet buffers.
+        size_t chunk = vm_transport && size > VM_WRITE_CHUNK ? VM_WRITE_CHUNK : size;
+        ssize_t n = send(socket_fd, bytes, chunk, flags);
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) return false;
         bytes += n;
@@ -163,11 +183,12 @@ static bool send_state(int socket_fd) {
     int n = snprintf(body, sizeof body,
                      "{\"mode\":\"%s\",\"checkpoint\":%" PRIu64 ",\"limit\":%" PRIu64
                      ",\"pending\":%s,\"live\":%s,\"canExport\":%s,"
-                     "\"buttons\":%" PRIu64 ",\"sticks\":[%d,%d,%d,%d],\"inspection\":%s}",
+                     "\"buttons\":%" PRIu64 ",\"sticks\":[%d,%d,%d,%d],\"inspection\":%s%s}",
                      state.mode, state.checkpoint, state.limit == UINT64_MAX ? 0 : state.limit,
                      state.pending ? "true" : "false", live ? "true" : "false",
                      tas_input_can_export() ? "true" : "false", state.input.buttons,
-                     state.input.sticks[0], state.input.sticks[1], state.input.sticks[2], state.input.sticks[3], inspection);
+                     state.input.sticks[0], state.input.sticks[1], state.input.sticks[2], state.input.sticks[3], inspection,
+                     vm_transport ? ",\"supportsSavestates\":true" : "");
     if (n < 0 || (size_t)n >= sizeof body) return fail(socket_fd, "Could not serialize the checkpoint.");
     return reply(socket_fd, REPLY_STATE, body, (uint32_t)n);
 }
@@ -214,18 +235,28 @@ static bool set_input(int socket_fd, const uint8_t *data) {
 static bool command(int socket_fd, uint8_t kind, uint32_t size, const uint8_t *data) {
     static const uint8_t lengths[] = {
         [CMD_STATE] = 0, [CMD_FRAME] = 8, [CMD_PAUSE] = 0, [CMD_RESUME] = 0,
-        [CMD_STEP] = 4, [CMD_INPUT] = 10, [CMD_EXPORT] = 0, [CMD_STOP] = 0
+        [CMD_STEP] = 4, [CMD_INPUT] = 10, [CMD_EXPORT] = 0, [CMD_STOP] = 0,
+        [CMD_SNAPSHOT_READY] = 0
     };
-    if (!kind || kind >= sizeof lengths || size != lengths[kind])
+    if (!kind || (kind > CMD_STOP && kind != CMD_SNAPSHOT_READY) || size != lengths[kind])
         return fail(socket_fd, "Invalid command or payload length.");
     switch (kind) {
     case CMD_STATE: return send_state(socket_fd);
     case CMD_FRAME: return send_frame(socket_fd, get_u64(data));
     case CMD_INPUT: return set_input(socket_fd, data);
     case CMD_EXPORT: return send_movie(socket_fd);
+    case CMD_SNAPSHOT_READY: {
+        if (!vm_transport) return fail(socket_fd, "The runtime has no VM snapshot backend.");
+        TasControlStatus state = tas_control_status();
+        if (strcmp(state.mode, "paused") || state.pending)
+            return fail(socket_fd, "Pause the game at a checkpoint before saving or loading.");
+        if (!renderer_sync()) return fail(socket_fd, "The renderer did not finish submitted work. Try again before saving.");
+        return send_state(socket_fd);
+    }
     case CMD_STOP:
         // Acknowledge before the game is allowed to exit.
         reply(socket_fd, REPLY_OK, NULL, 0);
+        if (vm_transport) tas_control_request(TAS_CONTROL_STOP, 0);
         return false;
     default: break;
     }
@@ -243,27 +274,130 @@ static bool command(int socket_fd, uint8_t kind, uint32_t size, const uint8_t *d
     return reply(socket_fd, REPLY_OK, NULL, 0);
 }
 
+static bool serve_request(int socket_fd) {
+    uint8_t header[5], data[10];
+    if (!read_exact(socket_fd, header, sizeof header)) return false;
+    uint32_t size = get_u32(header + 1);
+    return size <= sizeof data && read_exact(socket_fd, data, size) && command(socket_fd, header[0], size, data);
+}
+
 static void *serve(void *arg) {
     int socket_fd = (int)(intptr_t)arg;
-    if (send_exact(socket_fd, wire_magic, sizeof wire_magic - 1) && send_exact(socket_fd, token, sizeof token)) {
-        uint8_t header[5], data[10];
-        while (read_exact(socket_fd, header, sizeof header)) {
-            uint32_t size = get_u32(header + 1);
-            if (size > sizeof data || !read_exact(socket_fd, data, size) ||
-                !command(socket_fd, header[0], size, data)) break;
-        }
-    }
+    if (send_exact(socket_fd, wire_magic, sizeof wire_magic - 1) && send_exact(socket_fd, token, sizeof token))
+        while (serve_request(socket_fd)) {}
     close(socket_fd);
     tas_control_request(TAS_CONTROL_STOP, 0);
     return NULL;
 }
 
-void tas_remote_start(void) {
-    const char *env_port = getenv("MHGU_TAS_FRONTEND_PORT");
-    if (!env_port) return;
+#ifdef __linux__
+static int accept_vm_host(int listener) {
+    for (;;) {
+        struct sockaddr_vm address = {0};
+        socklen_t length = sizeof address;
+        int peer = accept(listener, (struct sockaddr *)&address, &length);
+        if (peer < 0) {
+            if (errno == EINTR) continue;
+            FATAL("TAS guest listen: %s\n", strerror(errno));
+        }
+        if (address.svm_cid == VMADDR_CID_HOST) return peer;
+        close(peer);
+    }
+}
+
+static bool receive_save_file(int peer, const char *path, uint32_t size) {
+    if (!size) return true;
+    FILE *file = fopen(path, "wb");
+    if (!file) return false;
+    uint8_t buffer[VM_WRITE_CHUNK];
+    while (size) {
+        size_t chunk = size < sizeof buffer ? size : sizeof buffer;
+        if (!read_exact(peer, buffer, chunk) || fwrite(buffer, 1, chunk, file) != chunk) break;
+        size -= (uint32_t)chunk;
+    }
+    return fclose(file) == 0 && !size;
+}
+
+static bool receive_starting_save(int peer, uint32_t size) {
+    enum { SAVE_FILE_LIMIT = 16 << 20 };
+    uint8_t header[4];
+    if (size < sizeof header || size > sizeof header + 2 * SAVE_FILE_LIMIT ||
+        !read_exact(peer, header, sizeof header)) {
+        fail(peer, "Invalid starting save payload.");
+        return false;
+    }
+    size -= sizeof header;
+    uint32_t system_size = get_u32(header);
+    if (!system_size || system_size > size || system_size > SAVE_FILE_LIMIT ||
+        size - system_size > SAVE_FILE_LIMIT) {
+        fail(peer, "Invalid starting save file sizes.");
+        return false;
+    }
+
+    char root[] = "/run/mhgu-import-XXXXXX";
+    if (!mkdtemp(root)) {
+        fail(peer, "Could not create a directory for the starting save.");
+        return false;
+    }
+    char slot[sizeof root + sizeof "/save_0"];
+    char system[sizeof slot + sizeof "/system"], backup[sizeof slot + sizeof "/system_backup"];
+    snprintf(slot, sizeof slot, "%s/save_0", root);
+    snprintf(system, sizeof system, "%s/system", slot);
+    snprintf(backup, sizeof backup, "%s/system_backup", slot);
+    if (mkdir(slot, 0700) || !receive_save_file(peer, system, system_size) ||
+        !receive_save_file(peer, backup, size - system_size) || setenv("MHGU_SAVE_DIR", root, 1)) {
+        unlink(system);
+        unlink(backup);
+        rmdir(slot);
+        rmdir(root);
+        fail(peer, "Could not finish importing the starting save.");
+        return false;
+    }
+    LOG("[tas] Imported starting save (%u bytes)\n", size);
+    reply(peer, REPLY_OK, NULL, 0);
+    return true;
+}
+
+// Accept the launcher's first request before the game can open its save. A status
+// request starts the game with the runtime image's bundled or empty save.
+static void wait_for_vm_boot(int listener) {
+    for (;;) {
+        int peer = accept_vm_host(listener);
+        bool ready = false;
+        uint8_t header[5];
+        if (read_exact(peer, header, sizeof header)) {
+            uint32_t size = get_u32(header + 1);
+            if (header[0] == CMD_STATE && !size) ready = send_state(peer);
+            else if (header[0] == CMD_STARTING_SAVE) ready = receive_starting_save(peer, size);
+            else fail(peer, "The first guest request must be status or a starting save.");
+        }
+        close(peer);
+        if (ready) return;
+    }
+}
+
+static void *serve_vm(void *arg) {
+    int listener = (int)(intptr_t)arg;
+    for (;;) {
+        // The host opens one connection per request. VM restores only need the listening socket.
+        int peer = accept_vm_host(listener);
+        serve_request(peer);
+        close(peer);
+    }
+}
+
+static int listen_vm(void) {
+    int socket_fd = socket(AF_VSOCK, SOCK_STREAM, 0);
+    struct sockaddr_vm address = {.svm_family = AF_VSOCK, .svm_cid = VMADDR_CID_ANY, .svm_port = VM_PORT};
+    if (socket_fd < 0 || bind(socket_fd, (struct sockaddr *)&address, sizeof address) || listen(socket_fd, 1))
+        FATAL("Could not start the TAS guest vsock listener: %s\n", strerror(errno));
+    return socket_fd;
+}
+#endif
+
+static int connect_frontend(const char *env_port) {
     const char *key = getenv("MHGU_TAS_FRONTEND_TOKEN"), *host = getenv("MHGU_TAS_FRONTEND_HOST");
-    if (!tas_control_enabled() || !key || strlen(key) != sizeof token)
-        FATAL("TAS frontend requires an interactive session and a 32-byte session token\n");
+    if (!key || strlen(key) != sizeof token) FATAL("TAS frontend requires a 32-byte session token\n");
     char *end;
     long port = strtol(env_port, &end, 10);
     if (end == env_port || *end || port <= 0 || port > UINT16_MAX) FATAL("Invalid TAS frontend port\n");
@@ -279,11 +413,34 @@ void tas_remote_start(void) {
     setsockopt(socket_fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
 #endif
     memcpy(token, key, sizeof token);
+    return socket_fd;
+}
+
+void tas_remote_start(void) {
+    const char *env_port = getenv("MHGU_TAS_FRONTEND_PORT");
+    const char *vsock = getenv("MHGU_TAS_VM_VSOCK");
+    if (!env_port && !vsock) return;
+    if (!tas_control_enabled()) FATAL("TAS frontend requires an interactive session\n");
     live = tas_boot_live_input();
     if (live) tas_input_enable_export();
+    void *(*worker_main)(void *) = serve;
+    int socket_fd;
+    if (vsock) {
+#ifdef __linux__
+        if (strcmp(vsock, "1") || env_port) FATAL("Set MHGU_TAS_VM_VSOCK=1 for a guest-only TAS connection\n");
+        socket_fd = listen_vm();
+        vm_transport = true;
+        worker_main = serve_vm;
+        wait_for_vm_boot(socket_fd);
+#else
+        FATAL("The TAS guest vsock listener requires Linux\n");
+#endif
+    } else {
+        socket_fd = connect_frontend(env_port);
+    }
     enabled = true;
     pthread_t worker;
-    int error = pthread_create(&worker, NULL, serve, (void *)(intptr_t)socket_fd);
+    int error = pthread_create(&worker, NULL, worker_main, (void *)(intptr_t)socket_fd);
     if (error) FATAL("Could not start TAS frontend transport (%d)\n", error);
     pthread_detach(worker);
 }
@@ -292,8 +449,11 @@ void tas_remote_start(void) {
     if (getenv("MHGU_TAS_FRONTEND_PORT")) FATAL("The TAS frontend transport requires macOS or Linux\n");
 }
 bool tas_remote_enabled(void) { return false; }
+bool tas_remote_is_vm(void) { return false; }
 void tas_remote_checkpoint(uint64_t index, uint64_t tick) { (void)index; (void)tick; }
 bool tas_remote_frame_due(void) { return false; }
+bool tas_remote_wait_for_frame(void) { return false; }
+bool tas_remote_wait_for_shader_build(void) { return false; }
 void tas_remote_publish_frame(uint64_t number, uint32_t width, uint32_t height,
                               bool bgra, bool flip_y, const void *pixels) {
     (void)number; (void)width; (void)height; (void)bgra; (void)flip_y; (void)pixels;

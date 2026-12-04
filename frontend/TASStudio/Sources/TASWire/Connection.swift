@@ -7,6 +7,7 @@ import Glibc
 
 private enum Command: UInt8 {
     case state = 1, frame, pause, resume, step, input, export, stop
+    case saveState, loadState
 }
 
 private enum Reply: UInt8 {
@@ -18,9 +19,12 @@ public final class TASConnection {
     fileprivate static let greeting = Data("MHGUTAS1-UI".utf8)
     private static let maxReply = 64 << 20
     private let descriptor: Int32
+    private let replyTimeout: Int
+    private var readTimeout = 4
 
-    fileprivate init(descriptor: Int32) {
+    fileprivate init(descriptor: Int32, replyTimeout: Int) {
         self.descriptor = descriptor
+        self.replyTimeout = replyTimeout
     }
 
     deinit { close(descriptor) }
@@ -33,8 +37,10 @@ public final class TASConnection {
                 let n = recv(descriptor, buffer.baseAddress!.advanced(by: offset), count - offset, 0)
                 if n == 0 { throw ProtocolError.disconnected }
                 if n < 0 {
-                    if errno == EINTR { continue }
-                    throw ProtocolError.system("Reading from the game", errno)
+                    let code = errno
+                    if code == EINTR { continue }
+                    if code == EAGAIN || code == EWOULDBLOCK { throw ProtocolError.replyTimeout(readTimeout) }
+                    throw ProtocolError.system("Reading from the game", code)
                 }
                 offset += n
             }
@@ -123,6 +129,28 @@ public final class TASConnection {
         try expectOK(.input, input.encode())
     }
 
+    public func saveState(to url: URL) throws { try transferState(.saveState, url) }
+    public func loadState(from url: URL) throws { try transferState(.loadState, url) }
+
+    private func transferState(_ command: Command, _ url: URL) throws {
+        let path = Data(url.path.utf8)
+        guard url.isFileURL, !path.isEmpty, path.count <= 4096 else {
+            throw ProtocolError.invalidMessage("Choose a local savestate path.")
+        }
+        try setReadTimeout(seconds: 300)
+        defer { try? setReadTimeout(seconds: replyTimeout) }
+        try expectOK(command, path)
+    }
+
+    fileprivate func setReadTimeout(seconds: Int) throws {
+        var timeout = timeval(tv_sec: seconds, tv_usec: 0)
+        guard setsockopt(descriptor, SOL_SOCKET, SO_RCVTIMEO, &timeout,
+                         socklen_t(MemoryLayout<timeval>.size)) == 0 else {
+            throw ProtocolError.system("Setting the TAS connection timeout", errno)
+        }
+        readTimeout = seconds
+    }
+
     public func exportMovie() throws -> Data {
         let (kind, body) = try exchange(.export)
         guard kind == .movie, body.count >= 16, body.prefix(8) == Data("MHGUTAS1".utf8) else {
@@ -179,9 +207,10 @@ public final class TASListener {
 
     deinit { close(descriptor) }
 
-    public func accept(token: String, whileRunning: () -> Bool = { true }) throws -> TASConnection {
+    public func accept(token: String, timeout: Int = 15, replyTimeout: Int = 4,
+                       whileRunning: () -> Bool = { true }) throws -> TASConnection {
         guard token.utf8.count == 32 else { throw ProtocolError.invalidMessage("Expected a 32-byte session token.") }
-        let until = DispatchTime.now() + .seconds(15)
+        let until = DispatchTime.now() + .seconds(timeout)
         while DispatchTime.now() < until {
             guard whileRunning() else { throw ProtocolError.disconnected }
             var watch = pollfd(fd: descriptor, events: Int16(POLLIN), revents: 0)
@@ -206,14 +235,15 @@ public final class TASListener {
             setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, optionSize)
             #endif
 
-            let connection = TASConnection(descriptor: fd)
+            let connection = TASConnection(descriptor: fd, replyTimeout: replyTimeout)
             do {
                 try connection.identify(token: token)
-                return connection
             } catch {
                 // An unrelated client can reach loopback, but cannot control this session.
                 continue
             }
+            try connection.setReadTimeout(seconds: replyTimeout)
+            return connection
         }
         throw ProtocolError.timeout
     }

@@ -43,7 +43,9 @@ package final class LocalSession {
                 }
                 try child.run()
                 process = child
-                connection = try listener.accept(token: token, whileRunning: { child.isRunning })
+                let timeout = environment["MHGU_TAS_FRONTEND_CONNECT_TIMEOUT"].flatMap(Int.init) ?? 15
+                connection = try listener.accept(token: token, timeout: min(max(timeout, 1), 300),
+                                                 whileRunning: { child.isRunning })
                 lastFrame = 0
                 let timer = DispatchSource.makeTimerSource(queue: queue)
                 timer.schedule(deadline: .now(), repeating: .milliseconds(25), leeway: .milliseconds(2))
@@ -63,6 +65,28 @@ package final class LocalSession {
             guard let connection else { return }
             do { try command(connection) }
             catch { handle(error) }
+        }
+    }
+
+    package func transferState(at url: URL, loading: Bool,
+                               completion: @escaping (Result<SessionState?, Error>) -> Void) {
+        queue.async { [self] in
+            do {
+                guard let connection else { throw ProtocolError.disconnected }
+                var state: SessionState?
+                if loading {
+                    try connection.loadState(from: url)
+                    lastFrame = 0
+                    state = try connection.state()
+                } else {
+                    try connection.saveState(to: url)
+                }
+                let restored = state
+                DispatchQueue.main.async { completion(.success(restored)) }
+            } catch {
+                handle(error)
+                DispatchQueue.main.async { completion(.failure(error)) }
+            }
         }
     }
 

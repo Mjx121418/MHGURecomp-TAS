@@ -16,6 +16,9 @@ Set these variables on the game process.
 | MHGU_TAS_FRONTEND_TOKEN | Fresh 32-byte ASCII session token |
 | MHGU_TAS_FRONTEND_HOST | Listener IPv4 address, 127.0.0.1 by default |
 
+TAS Studio also accepts `MHGU_TAS_FRONTEND_CONNECT_TIMEOUT` in seconds for a
+launcher that starts a VM before connecting. Its default is 15 seconds.
+
 The SwiftUI launcher binds a random loopback port and generates a fresh token. The runtime
 connects to it and sends the 11 ASCII bytes of **MHGUTAS1-UI**, followed by the 32 token
 bytes. The frontend validates both before sending commands. A VM transport should preserve
@@ -38,6 +41,8 @@ runtime process and holds one connection for its lifetime.
 | 6 | Set live input | u16 button bits and four i16 sticks, all big-endian |
 | 7 | Export input movie | Empty |
 | 8 | Stop | Empty |
+| 9 | Save VM state | UTF-8 absolute directory path, up to 4096 bytes |
+| 10 | Load VM state | UTF-8 absolute directory path, up to 4096 bytes |
 
 Input uses Switch Npad bits 0–15 and the stick order left X, left Y, right X, right Y.
 Stick values span -32767 to 32767 with Y up. The latest packet becomes eligible at a
@@ -49,6 +54,12 @@ Pause and resume acknowledgements confirm the command was accepted. Poll status 
 when execution reaches the requested state. Export is available while a live session is
 paused after at least one interval. It contains all controller packets applied since boot,
 so replay uses the same initial game save and TAS settings. The reply is capped at 64 MiB.
+
+A VM launcher that reports `supportsSavestates: true` accepts commands 9 and 10 while
+paused at a checkpoint with no pending command. The launcher resolves the path on the
+host and acknowledges only after writing or restoring the slot. A new save requires
+an unused directory name. After a successful load, the frontend requests status again
+and fetches preview frames starting at frame number 0.
 
 ## Replies
 
@@ -73,3 +84,28 @@ payload is a packed four-byte-per-pixel image in top-to-bottom row order, up to 
 wide. Continuous play samples previews at a target of 30 fps. Counted steps publish completed
 presentation frames.
 The frontend displays the latest frame it received, including during a pause.
+
+## Virtio socket transport
+
+`MHGU_TAS_VM_VSOCK=1` enables a Linux guest listener on port 4053 for the host.
+The Apple Virtualization launcher handles the usual frontend handshake on
+loopback and forwards one framed request per guest connection. The guest closes
+the connection after its reply and keeps the listener open across restores.
+
+On a fresh boot, the guest waits for the first host request before starting the
+game. A status request starts with the bundled or empty save. If
+`MHGU_TAS_VZ_SAVE_DIR` is set, the launcher instead sends guest-only request 12.
+Its body is the big-endian u32 length of `system`, followed by its bytes and the
+bytes of `system_backup` if present. Each file is limited to 16 MiB. The guest
+acknowledges after installing the files in a private directory in guest RAM.
+The snapshot carries that directory on restore.
+
+During Resume and counted steps, the VM waits for shader and pipeline builds
+needed by each draw or compute dispatch. Counted steps also wait for their
+preview copies before publishing the completed frames.
+
+The launcher handles save and load paths on the Mac. Before saving, it sends a
+guest-only request of kind 11 with an empty payload. The guest requires a paused
+checkpoint and returns a status reply once submitted rendering finishes. If the
+wait times out, the request fails. The launcher waits for the connection to
+close before pausing the whole VM.

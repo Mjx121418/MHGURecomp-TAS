@@ -24,6 +24,9 @@ Config g_config = {
     .mouse_sensitivity = 1.0f,
 };
 
+// The recompiled docked display setup reads these dimensions (tools/gen.py).
+uint32_t g_render_size[2] = {DOCKED_WIDTH, DOCKED_HEIGHT};
+
 static const char DEFAULT_INI[] =
     "; MHGU Recomp settings. Delete this file to get the defaults back: it is written again at the next start.\n"
     "\n"
@@ -202,6 +205,11 @@ void config_load(void) {
     if ((e = getenv("MHGU_PAD_POSITIONAL"))) g_config.face_buttons = atoi(e) ? FACE_POSITION : FACE_LABEL;
     if ((e = getenv("MHGU_LDN_PORT")) && atoi(e) > 0) g_config.ldn_port = atoi(e);
     if ((e = getenv("MHGU_LDN_JOIN"))) snprintf(g_config.ldn_join, sizeof g_config.ldn_join, "%s", e);
+    if ((e = getenv("MHGU_TAS_VM_VSOCK")) && !strcmp(e, "1")) {
+        g_render_size[0] = 480;
+        g_render_size[1] = 270;
+        LOG("[config] VM render resolution: %ux%u\n", g_render_size[0], g_render_size[1]);
+    }
 
     static const char *const modes[] = {"windowed", "fullscreen", "borderless"};
     LOG("[config] %s: %s %dx%d, vsync %s, face buttons by %s\n", path,

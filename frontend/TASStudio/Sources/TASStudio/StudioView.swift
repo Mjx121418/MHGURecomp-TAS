@@ -48,22 +48,34 @@ struct StudioView: View {
                     }
                     .help("Advance the selected number of frames. N advances one frame.")
                 }
-                .disabled(model.session?.canAdvance != true)
+                .disabled(model.transferringState || model.session?.canAdvance != true)
+
+                if model.session?.supportsSavestates == true {
+                    Button { model.saveState() } label: {
+                        Label("Save State", systemImage: "square.and.arrow.down")
+                    }
+                    .disabled(!model.canUseSavestates)
+
+                    Button { model.loadState() } label: {
+                        Label("Load State", systemImage: "arrow.counterclockwise")
+                    }
+                    .disabled(!model.canUseSavestates)
+                }
 
                 Button { model.exportMovie() } label: {
                     Label("Export Movie", systemImage: "square.and.arrow.up")
                 }
-                .disabled(model.session?.canExport != true || model.session?.mode != .paused ||
+                .disabled(model.transferringState || model.session?.canExport != true || model.session?.mode != .paused ||
                           model.session?.pending == true)
 
                 Button { model.stop() } label: { Label("End Session", systemImage: "stop") }
-                    .disabled(!model.active)
+                    .disabled(!model.active || model.transferringState)
             }
         }
     }
 
     private var canPlayPause: Bool {
-        guard let session = model.session, !session.pending else { return false }
+        guard !model.transferringState, let session = model.session, !session.pending else { return false }
         return session.canAdvance || session.mode == .running || session.mode == .stepping
     }
 

@@ -177,7 +177,7 @@ void backend_execute(uint64_t handle);            // run a recorded command list
 void backend_present(NvnTexture *tex);            // show a texture in the window
 void backend_texture_destroyed(NvnTexture *tex);
 void backend_pool_written(uint64_t addr, uint64_t size);
-void renderer_sync(void);
+bool renderer_sync(void);                         // false if submitted work did not finish
 uint64_t renderer_fence_seq(void);
 void renderer_wait_seq(uint64_t seq);
 void renderer_flush(void);

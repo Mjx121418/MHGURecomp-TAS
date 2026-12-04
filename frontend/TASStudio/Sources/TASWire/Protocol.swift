@@ -32,10 +32,13 @@ public struct SessionState: Decodable, Sendable {
     public let buttons: UInt16
     public let sticks: [Int16]
     public let inspection: CheckpointState?
+    public let supportsSavestates: Bool?
 
     public var canAdvance: Bool {
         mode == .paused && !pending && (limit == 0 || checkpoint < limit)
     }
+
+    public var canUseSavestates: Bool { supportsSavestates == true && mode == .paused && !pending }
 }
 
 public struct CheckpointState: Decodable, Sendable {
@@ -92,6 +95,7 @@ public enum ProtocolError: LocalizedError {
     case rejected(String)
     case disconnected
     case timeout
+    case replyTimeout(Int)
     case system(String, Int32)
 
     public var errorDescription: String? {
@@ -99,6 +103,7 @@ public enum ProtocolError: LocalizedError {
         case let .invalidMessage(message), let .rejected(message): return message
         case .disconnected: return "The game closed the connection."
         case .timeout: return "The game did not connect in time."
+        case let .replyTimeout(seconds): return "The game did not reply within \(seconds) seconds."
         case let .system(operation, code):
             return "\(operation): \(NSError(domain: NSPOSIXErrorDomain, code: Int(code)).localizedDescription)"
         }
