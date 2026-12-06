@@ -27,7 +27,8 @@ struct StudioView: View {
                 }
                 .padding(.horizontal, 20)
                 .frame(minWidth: 560, maxHeight: .infinity)
-                InspectorView(state: model.session?.inspection)
+                InspectorView(state: model.session?.inspection, previous: model.previousInspection,
+                              staged: model.session?.live == true ? model.input : nil)
                     .frame(minWidth: 260, idealWidth: 310, maxWidth: 420)
             }
         }

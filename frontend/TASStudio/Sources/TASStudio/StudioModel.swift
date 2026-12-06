@@ -20,6 +20,7 @@ final class StudioModel: ObservableObject {
     static let stickLimit = Int(Int16.max)
 
     @Published private(set) var session: SessionState?
+    @Published private(set) var previousInspection: CheckpointState?
     @Published private(set) var preview: CGImage?
     @Published private(set) var previewNumber: UInt64 = 0
     @Published private(set) var active = false
@@ -57,6 +58,7 @@ final class StudioModel: ObservableObject {
             return
         }
         session = nil
+        previousInspection = nil
         preview = nil
         previewNumber = 0
         active = true
@@ -77,6 +79,9 @@ final class StudioModel: ObservableObject {
         switch event {
         case let .state(state):
             if session == nil && state.canUseSavestates { adoptInput(from: state) }
+            if let current = session?.inspection, let next = state.inspection, current.index != next.index {
+                previousInspection = current.index < next.index ? current : nil
+            }
             session = state
             if message == "Starting the game…" { message = nil }
         case let .frame(frame):
@@ -100,6 +105,7 @@ final class StudioModel: ObservableObject {
             active = false
             transferringState = false
             session = nil
+            previousInspection = nil
             resetKeys()
             if let status, status != 0 {
                 message = "Game exited with status \(status). See the game’s terminal output."
@@ -179,6 +185,7 @@ final class StudioModel: ObservableObject {
             self.transferringState = false
             guard case let .success(restored) = result else { return }
             if let restored {
+                self.previousInspection = nil
                 self.session = restored
                 self.preview = nil
                 self.previewNumber = 0

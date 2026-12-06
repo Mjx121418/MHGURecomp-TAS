@@ -86,6 +86,13 @@ and virtual tick so the frontend can label the values precisely. Unavailable fie
 serialize as null. The inspector uses the read-only checkpoint values also used in
 diagnostic traces.
 
+The runtime may include `applied_input` for the last completed interval, with a zero-based
+interval number, buttons, and four stick values. The top-level input is the controller's
+staged state. `rng_draws` counts calls to the observed integer RNG routine for the game
+and global streams since boot. Other game paths can also update the RNG state. Actor entries
+may include a lifetime counter and combat data such as HP, command-table and melee timing,
+and monster part thresholds. These additions are optional for older runtimes.
+
 A preview starts with the presented frame number (u64), width (u32), and height (u32), in
 big-endian order, then a one-byte channel order (0 for RGBA, 1 for BGRA). The remaining
 payload is a packed four-byte-per-pixel image in top-to-bottom row order, up to 960 pixels

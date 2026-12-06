@@ -26,7 +26,7 @@
 enum { CMD_STATE = 1, CMD_FRAME, CMD_PAUSE, CMD_RESUME, CMD_STEP, CMD_INPUT, CMD_EXPORT, CMD_STOP };
 enum { CMD_SNAPSHOT_READY = 11, CMD_STARTING_SAVE = 12, CMD_RECORD_FROM_HERE = 13, VM_PORT = 4053 };
 enum { REPLY_OK = 0x80, REPLY_ERROR, REPLY_STATE, REPLY_FRAME, REPLY_MOVIE };
-enum { FRAME_HEADER = 17, FRAME_WIDTH = 960, FRAME_MAX_BYTES = 32 << 20, CHECKPOINT_MAX_BYTES = 8192 };
+enum { FRAME_HEADER = 17, FRAME_WIDTH = 960, FRAME_MAX_BYTES = 32 << 20, CHECKPOINT_MAX_BYTES = 16384 };
 enum { VM_WRITE_CHUNK = 16 << 10 };
 static const char wire_magic[] = "MHGUTAS1-UI";
 
@@ -49,7 +49,7 @@ void tas_remote_checkpoint(uint64_t index, uint64_t tick) {
     size_t size = 0;
     FILE *out = open_memstream(&json, &size);
     if (!out) return;
-    tas_write_checkpoint(out, index, tick);
+    tas_write_inspection(out, index, tick);
     if (!fclose(out) && size < sizeof checkpoint_json) {
         pthread_mutex_lock(&snapshots);
         memcpy(checkpoint_json, json, size + 1);

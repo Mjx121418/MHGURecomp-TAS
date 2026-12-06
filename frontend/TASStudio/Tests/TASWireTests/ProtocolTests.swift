@@ -44,6 +44,8 @@ final class ProtocolTests: XCTestCase {
         XCTAssertFalse(state.canUseSavestates)
         XCTAssertEqual(state.inspection?.questNumber, 425)
         XCTAssertEqual(state.inspection?.enemies?[1]?.hpBits, 1350)
+        XCTAssertNil(state.inspection?.appliedInput)
+        XCTAssertNil(state.inspection?.enemies?[1]?.maxHp)
 
         var vm = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
         vm["supportsSavestates"] = true
@@ -52,6 +54,38 @@ final class ProtocolTests: XCTestCase {
         vm["pending"] = true
         let busyState = try JSONDecoder().decode(SessionState.self, from: JSONSerialization.data(withJSONObject: vm))
         XCTAssertFalse(busyState.canUseSavestates)
+    }
+
+    func testExpandedInspection() throws {
+        let data = Data("""
+            {"index":3,"tick":1280000,"local_slot":0,
+             "applied_input":{"interval":1,"buttons":2,"sticks":[-50,0,0,50]},
+             "rng_draws":{"game":1,"global":43},
+             "players":[{"readable":true,"lifetime":1,"hp_bits":100,"motion_rate_bits":1065353216,
+                         "melee_attack":{"number":2,"motion_value":30,"opens_in_bits":0,"active_time_bits":1065353216},
+                         "command_table":{"table_id":2004,"active":true,"frame_step_bits":[0,1065353216],
+                                          "entry_count":2,"matched_entries":[1],"entry_timing_bits":[null,[0,1065353216,1073741824]]}}],
+             "enemies":[{"readable":true,"lifetime":2,"network_id":4,"hp_bits":1350,"max_hp":1360,
+                         "parts":[{"slot":2,"remaining":-1,"cycles":3}]}]}
+            """.utf8)
+        let inspection = try JSONDecoder().decode(CheckpointState.self, from: data)
+        XCTAssertEqual(inspection.localSlot, 0)
+        XCTAssertEqual(inspection.appliedInput?.interval, 1)
+        XCTAssertEqual(inspection.appliedInput?.sticks, [-50, 0, 0, 50])
+        XCTAssertEqual(inspection.rngDraws?.global, 43)
+        let hunter = try XCTUnwrap(inspection.players?.first.flatMap { $0 })
+        XCTAssertEqual(hunter.hpBits, 100)
+        XCTAssertEqual(hunter.motionRateBits.map(Float.init(bitPattern:)), 1)
+        XCTAssertEqual(hunter.meleeAttack?.motionValue, 30)
+        XCTAssertEqual(hunter.commandTable?.matchedEntries, [1])
+        XCTAssertNil(hunter.commandTable?.entryTimingBits?[0])
+        XCTAssertEqual(hunter.commandTable?.entryTimingBits?[1], [0, 1065353216, 1073741824])
+        let monster = try XCTUnwrap(inspection.enemies?.first.flatMap { $0 })
+        XCTAssertEqual(monster.lifetime, 2)
+        XCTAssertEqual(monster.networkId, 4)
+        XCTAssertEqual(monster.maxHp, 1360)
+        XCTAssertEqual(monster.parts?.first?.remaining, -1)
+        XCTAssertEqual(monster.parts?.first?.cycles, 3)
     }
 
     func testReplayMovieIntervalCount() throws {
@@ -314,13 +348,22 @@ final class ProtocolTests: XCTestCase {
             throw ProtocolError.invalidMessage("The expected game state was not reached.")
         }
 
-        XCTAssertEqual(try waitForState { $0.mode == .paused }.checkpoint, 1)
+        let initial = try waitForState { $0.mode == .paused }
+        XCTAssertEqual(initial.checkpoint, 1)
+        XCTAssertNil(initial.inspection?.appliedInput)
         XCTAssertThrowsError(try client.exportMovie())
         XCTAssertThrowsError(try client.step(200))
         try client.setInput(ControllerInput(buttons: 2, sticks: [-32767, 17000, 0, 0]))
         try client.step(3)
         let stepped = try waitForState { $0.mode == .paused && $0.checkpoint == 4 }
         XCTAssertEqual(stepped.inspection?.index, 4)
+        XCTAssertEqual(stepped.inspection?.appliedInput?.interval, 2)
+        XCTAssertEqual(stepped.inspection?.appliedInput?.buttons, 2)
+        XCTAssertEqual(stepped.inspection?.appliedInput?.sticks, [-32767, 17000, 0, 0])
+        try client.setInput(ControllerInput(buttons: 1))
+        let staged = try client.state()
+        XCTAssertEqual(staged.buttons, 1)
+        XCTAssertEqual(staged.inspection?.appliedInput?.buttons, 2)
 
         let movie = try client.exportMovie()
         XCTAssertEqual(movie.count, 16 + 3 * 24)

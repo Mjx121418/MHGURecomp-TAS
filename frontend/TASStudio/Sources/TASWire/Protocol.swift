@@ -46,23 +46,73 @@ public struct SessionState: Decodable, Sendable {
 public struct CheckpointState: Decodable, Sendable {
     public let index, tick: UInt64
     public let town, questNumber, questPhase, questStage: UInt32?
+    public let localSlot: Int?
     public let timerBits, gameRng, globalRng: [UInt32]?
+    public let appliedInput: AppliedInput?
+    public let rngDraws: RNGDraws?
     public let players, enemies: [Entity?]?
 
     enum CodingKeys: String, CodingKey {
         case index, tick, town, players, enemies
         case questNumber = "quest_number", questPhase = "quest_phase", questStage = "quest_stage"
         case timerBits = "timer_bits", gameRng = "game_rng", globalRng = "global_rng"
+        case localSlot = "local_slot", appliedInput = "applied_input", rngDraws = "rng_draws"
+    }
+
+    public struct AppliedInput: Decodable, Sendable {
+        public let interval: UInt64
+        public let buttons: UInt16
+        public let sticks: [Int16]
+    }
+
+    public struct RNGDraws: Decodable, Sendable {
+        public let game, global: UInt64
     }
 
     public struct Entity: Decodable, Sendable {
         public let readable: Bool
+        public let lifetime: UInt64?
         public let positionBits: [UInt32]?
         public let zone, action, actionNo, hpBits: UInt32?
+        public let networkId, maxHp, motionRateBits: UInt32?
+        public let meleeAttack: MeleeAttack?
+        public let commandTable: CommandTable?
+        public let parts: [Part]?
 
         enum CodingKeys: String, CodingKey {
-            case readable, zone, action
+            case readable, zone, action, lifetime, parts
             case positionBits = "position_bits", actionNo = "action_no", hpBits = "hp_bits"
+            case networkId = "network_id", maxHp = "max_hp", motionRateBits = "motion_rate_bits"
+            case meleeAttack = "melee_attack", commandTable = "command_table"
+        }
+
+        public struct MeleeAttack: Decodable, Sendable {
+            public let number: UInt16
+            public let motionValue: Int16
+            public let opensInBits, activeTimeBits: UInt32
+
+            enum CodingKeys: String, CodingKey {
+                case number, motionValue = "motion_value", opensInBits = "opens_in_bits", activeTimeBits = "active_time_bits"
+            }
+        }
+
+        public struct CommandTable: Decodable, Sendable {
+            public let tableId: UInt32
+            public let active: Bool
+            public let frameStepBits: [UInt32]?
+            public let delayBits: UInt32?
+            public let entryCount: Int?
+            public let matchedEntries: [Int]?
+            public let entryTimingBits: [[UInt32]?]?
+
+            enum CodingKeys: String, CodingKey {
+                case active, tableId = "table_id", frameStepBits = "frame_step_bits", delayBits = "delay_bits"
+                case entryCount = "entry_count", matchedEntries = "matched_entries", entryTimingBits = "entry_timing_bits"
+            }
+        }
+
+        public struct Part: Decodable, Sendable {
+            public let slot, remaining, cycles: Int
         }
     }
 }

@@ -159,18 +159,18 @@ bool fnhook_entry_word(uint32_t pc, uint32_t *w) {
 // ---- function hooks (rt.h)
 uint8_t g_fnhook[HLE_BASE >> 5];
 #define MAX_HOOKS 512
-static struct { uint32_t addr, detour; } hooks[MAX_HOOKS];
+typedef struct {
+    uint32_t addr, detour;
+    void (*observer)(const Cpu *);
+} FnHook;
+static FnHook hooks[MAX_HOOKS];
 static struct { uint32_t at, addr; bool original; } tramps[MAX_HOOKS];
 static int nhooks, ntramps;
 static pthread_mutex_t hook_lock = PTHREAD_MUTEX_INITIALIZER;
 static __thread uint32_t t_hook_bypass;  // the next entry of this function runs it (the hook's original)
 
-bool fnhook_set(uint32_t addr, uint32_t detour) {
-    if (addr >= HLE_BASE || !dispatch_lookup(addr)) {
-        LOG("[hook] %08x is not the start of a recompiled function: not hooked\n", addr);
-        return false;
-    }
-    pthread_mutex_lock(&hook_lock);
+// Called with hook_lock held.
+static FnHook *create_hook(uint32_t addr) {
     int i = 0;
     while (i < nhooks && hooks[i].addr != addr) i++;
     if (i == nhooks) {
@@ -178,28 +178,62 @@ bool fnhook_set(uint32_t addr, uint32_t detour) {
         hooks[i].addr = addr;
         __atomic_store_n(&nhooks, nhooks + 1, __ATOMIC_RELEASE);
     }
-    __atomic_store_n(&hooks[i].detour, detour, __ATOMIC_RELEASE);
+    return &hooks[i];
+}
+
+static void update_hook_bit(const FnHook *hook) {
+    uint32_t addr = hook->addr;
     uint8_t bit = (uint8_t)(1u << ((addr >> 2) & 7));
-    if (detour) __atomic_fetch_or(&g_fnhook[addr >> 5], bit, __ATOMIC_RELEASE);
+    if (hook->detour || hook->observer) __atomic_fetch_or(&g_fnhook[addr >> 5], bit, __ATOMIC_RELEASE);
     else __atomic_fetch_and(&g_fnhook[addr >> 5], (uint8_t)~bit, __ATOMIC_RELEASE);
+}
+
+bool fnhook_set(uint32_t addr, uint32_t detour) {
+    if (addr >= HLE_BASE || !dispatch_lookup(addr)) {
+        LOG("[hook] %08x is not the start of a recompiled function: not hooked\n", addr);
+        return false;
+    }
+    pthread_mutex_lock(&hook_lock);
+    FnHook *hook = create_hook(addr);
+    __atomic_store_n(&hook->detour, detour, __ATOMIC_RELEASE);
+    update_hook_bit(hook);
     pthread_mutex_unlock(&hook_lock);
     return true;
 }
 
-uint32_t fnhook_get(uint32_t addr) {
+bool fnhook_observe(uint32_t addr, void (*observer)(const Cpu *)) {
+    if (addr >= HLE_BASE || !dispatch_lookup(addr)) return false;
+    pthread_mutex_lock(&hook_lock);
+    FnHook *hook = create_hook(addr);
+    __atomic_store_n(&hook->observer, observer, __ATOMIC_RELEASE);
+    update_hook_bit(hook);
+    pthread_mutex_unlock(&hook_lock);
+    return true;
+}
+
+static FnHook *find_hook(uint32_t addr) {
     int n = __atomic_load_n(&nhooks, __ATOMIC_ACQUIRE);
     for (int i = 0; i < n; i++)
-        if (hooks[i].addr == addr) return __atomic_load_n(&hooks[i].detour, __ATOMIC_ACQUIRE);
-    return 0;
+        if (hooks[i].addr == addr) return &hooks[i];
+    return NULL;
+}
+
+uint32_t fnhook_get(uint32_t addr) {
+    FnHook *hook = find_hook(addr);
+    return hook ? __atomic_load_n(&hook->detour, __ATOMIC_ACQUIRE) : 0;
 }
 
 int fnhook_enter(Cpu *c, uint32_t addr) {
-    if (t_hook_bypass == addr) {
-        t_hook_bypass = 0;
+    bool original = t_hook_bypass == addr;
+    if (original) t_hook_bypass = 0;
+    FnHook *hook = find_hook(addr);
+    if (!hook) return 0;
+    uint32_t detour = original ? 0 : __atomic_load_n(&hook->detour, __ATOMIC_ACQUIRE);
+    if (!detour) {
+        void (*observer)(const Cpu *) = __atomic_load_n(&hook->observer, __ATOMIC_ACQUIRE);
+        if (observer) observer(c);
         return 0;
     }
-    uint32_t detour = fnhook_get(addr);
-    if (!detour) return 0;
     c->pc = detour;  // (in the function's place: the detour returns to the function's caller)
     rt_dispatch(c);
     return 1;

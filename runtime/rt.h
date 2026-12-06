@@ -67,6 +67,8 @@ void hle_override(uint32_t guest_addr, HostFn fn, const char *name);
 // (fnhook_add_trampoline) does the same when guest code calls it (original), or runs addr (a hook's predecessor).
 bool fnhook_set(uint32_t addr, uint32_t detour);
 uint32_t fnhook_get(uint32_t addr);
+// Observe an original function entry without changing the guest CPU or redirecting execution.
+bool fnhook_observe(uint32_t addr, void (*observer)(const Cpu *));
 void fnhook_call_original(Cpu *c, uint32_t addr);
 void fnhook_add_trampoline(uint32_t at, uint32_t addr, bool original);
 // A hook that writes over a function's first two words in guest memory (Forge's `ldr pc, [pc, #-4]; .word detour`)
