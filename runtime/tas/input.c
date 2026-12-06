@@ -40,9 +40,38 @@ static void put_le32(uint8_t *p, uint32_t value) {
     p[3] = (uint8_t)(value >> 24);
 }
 
+static bool write_packet(FILE *file, const InputPacket *input) {
+    uint8_t row[MOVIE_PACKET_SIZE];
+    put_le32(row, (uint32_t)input->buttons);
+    put_le32(row + 4, (uint32_t)(input->buttons >> 32));
+    for (unsigned i = 0; i < 4; i++) put_le32(row + 8 + 4 * i, (uint32_t)input->sticks[i]);
+    return fwrite(row, 1, sizeof row, file) == sizeof row;
+}
+
 void tas_input_enable_export(void) {
     export.file = tmpfile();
     if (!export.file) FATAL("TAS input export: could not create a temporary movie\n");
+}
+
+const char *tas_input_record_from_replay(uint32_t intervals) {
+    if (!packets) return "No replay is active.";
+    if (intervals >= max_export_intervals) return "The replay prefix leaves no room in the 64 MiB movie.";
+    FILE *file = tmpfile();
+    if (!file) return "Could not create a temporary movie.";
+    uint32_t count = 0;
+    while (count < intervals && write_packet(file, &packets[count])) count++;
+    if (count != intervals || fflush(file)) {
+        fclose(file);
+        return "Could not copy the replay prefix.";
+    }
+    pthread_mutex_lock(&export.lock);
+    export.file = file;
+    export.count = count;
+    pthread_mutex_unlock(&export.lock);
+    free(packets);
+    packets = NULL;
+    selected = &neutral;
+    return NULL;
 }
 
 bool tas_input_can_export(void) {
@@ -134,15 +163,11 @@ void tas_input_latch_live(const InputPacket *input) {
     apply_packet(input);
     if (!recording.path && !export.file) return;
 
-    uint8_t row[MOVIE_PACKET_SIZE];
-    put_le32(row, (uint32_t)input->buttons);
-    put_le32(row + 4, (uint32_t)(input->buttons >> 32));
-    for (unsigned i = 0; i < 4; i++) put_le32(row + 8 + 4 * i, (uint32_t)input->sticks[i]);
     if (export.file) {
         pthread_mutex_lock(&export.lock);
         if (export.count == max_export_intervals) export.too_large = true;
         else if (!export.failed) {
-            if (fwrite(row, 1, sizeof row, export.file) == sizeof row) export.count++;
+            if (write_packet(export.file, input)) export.count++;
             else export.failed = true;
         }
         pthread_mutex_unlock(&export.lock);
@@ -158,7 +183,7 @@ void tas_input_latch_live(const InputPacket *input) {
             FATAL("TAS input recording: could not write header to %s\n", recording.path);
     }
     if (recording.count == UINT32_MAX) FATAL("TAS input recording: interval count exceeds the movie format\n");
-    if (fwrite(row, 1, sizeof row, recording.file) != sizeof row)
+    if (!write_packet(recording.file, input))
         FATAL("TAS input recording: could not write interval %" PRIu32 " to %s\n", recording.count, recording.path);
     recording.count++;
 }

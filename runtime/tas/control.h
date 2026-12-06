@@ -11,20 +11,21 @@ typedef enum {
 typedef struct {
     const char *mode;
     uint64_t checkpoint, limit;
-    bool pending;
+    bool pending, live;
     InputPacket input;
 } TasControlStatus;
 
 // Enable on the main thread before creating the TAS controller.
-void tas_control_enable(void);
+void tas_control_enable(bool live, uint64_t limit);
 bool tas_control_enabled(void);
 // Publish the latest host controller state from the window thread.
 void tas_control_set_input(InputPacket input);
 // Queue a host request without waiting for guest execution. Frames applies to STEP only.
 bool tas_control_request(TasControlCommand command, uint64_t frames);
 TasControlStatus tas_control_status(void);
+const char *tas_control_record_from_here(void);
 // Controller only, with the guest parked at an event or checkpoint.
 void tas_control_pace(uint64_t tick);
 // Wait at a parked frame boundary. On advance, write the next live packet if requested.
-bool tas_control_advance(uint64_t checkpoint, uint64_t tick, uint64_t limit, InputPacket *input);
+bool tas_control_advance(uint64_t checkpoint, uint64_t tick, InputPacket *input, bool *live);
 void tas_control_finish(void);

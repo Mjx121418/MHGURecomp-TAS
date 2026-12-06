@@ -16,6 +16,7 @@
 
 #include "../../overlay.h"
 #include "../../tas/remote.h"
+#include "../../tas/video.h"
 #include "vk.h"
 
 VkG g_vk;
@@ -51,7 +52,7 @@ static VKAPI_ATTR VkBool32 VKAPI_CALL debug_cb(VkDebugUtilsMessageSeverityFlagBi
 static void create_instance(void) {
     const char *ext[16];
     uint32_t n_ext = 0;
-    if (!tas_remote_enabled()) {
+    if (!tas_remote_enabled() && !tas_video_enabled()) {
         Uint32 n_sdl = 0;
         const char *const *sdl_ext = SDL_Vulkan_GetInstanceExtensions(&n_sdl);
         if (!sdl_ext) FATAL("SDL_Vulkan_GetInstanceExtensions: %s\n", SDL_GetError());
@@ -517,10 +518,12 @@ static bool shot_frame(uint64_t f) {
 
 uint32_t nvn_window_origin(void);
 
-static void present_to_frontend(TexBackend *b) {
+static void present_to_capture(TexBackend *b) {
+    bool video = tas_video_enabled();
     bool bgra = b->format == VK_FORMAT_B8G8R8A8_UNORM || b->format == VK_FORMAT_B8G8R8A8_SRGB;
     bool rgba = b->format == VK_FORMAT_R8G8B8A8_UNORM || b->format == VK_FORMAT_R8G8B8A8_SRGB;
-    if (!(bgra || rgba) || !tas_remote_frame_due()) {
+    if (video && !(bgra || rgba)) FATAL("TAS video: unsupported presentation format\n");
+    if (!(bgra || rgba) || !(video || tas_remote_frame_due())) {
         vk_submit_extra(VK_NULL_HANDLE, VK_NULL_HANDLE);
         return;
     }
@@ -534,8 +537,13 @@ static void present_to_frontend(TexBackend *b) {
                               .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
                               .imageExtent = {b->width, b->height, 1}};
     vkCmdCopyImageToBuffer(cb, b->image, VK_IMAGE_LAYOUT_GENERAL, out.buf, 1, &copy);
-    if (vk_finish_readback(out, size))
-        tas_remote_publish_frame(g_frames + 1, b->width, b->height, bgra, nvn_window_origin() == 0, out.ptr);
+    if (!vk_finish_readback(out, size)) {
+        if (video) FATAL("TAS video: could not read the presented frame\n");
+        return;
+    }
+    bool flip_y = nvn_window_origin() == 0;
+    if (video) tas_video_write(b->width, b->height, bgra, flip_y, out.ptr);
+    else tas_remote_publish_frame(g_frames + 1, b->width, b->height, bgra, flip_y, out.ptr);
 }
 
 void backend_present(NvnTexture *t) {
@@ -543,7 +551,7 @@ void backend_present(NvnTexture *t) {
     TexBackend *b = vk_tex(t, true);
     b->presented = true;
     vk_end_pass();
-    if (tas_remote_enabled()) present_to_frontend(b);
+    if (tas_remote_enabled() || tas_video_enabled()) present_to_capture(b);
     else if (frame_begin()) {
         // the game's image, as large as fits with its aspect ratio, centred
         double ww = g_vk.sc_extent.width, wh = g_vk.sc_extent.height, s = fmin(ww / t->width, wh / t->height);
@@ -655,7 +663,7 @@ void backend_init(void) {
     if (done) return;
     done = true;
     create_instance();
-    if (!tas_remote_enabled()) {
+    if (!tas_remote_enabled() && !tas_video_enabled()) {
         if (!ui_window()) FATAL("no window\n");
 #ifdef __APPLE__
         if (!SDL_RunOnMainThread(create_surface, NULL, true)) FATAL("SDL_RunOnMainThread: %s\n", SDL_GetError());

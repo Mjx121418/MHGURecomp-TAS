@@ -21,6 +21,7 @@
 
 #include "../../kernel.h"
 #include "../../tas/remote.h"
+#include "../../tas/video.h"
 #include "shaders.h"
 #include "vk.h"
 
@@ -307,8 +308,8 @@ bool vk_finish_readback(VkSpan span, uint64_t size) {
                          0, 0, NULL, 1, &barrier, 0, NULL);
     uint64_t seq = vk_pending_seq();
     renderer_submit();
-    // A counted VM step must publish the presented pixels even when the guest is slow.
-    if (tas_remote_wait_for_frame()) {
+    // A counted VM step or a video export must deliver the presented pixels.
+    if (tas_remote_wait_for_frame() || tas_video_enabled()) {
         if (!wait_for_seq(seq, UINT64_MAX)) return false;
     } else {
         vk_wait_seq(seq);
@@ -555,7 +556,7 @@ static void set_state(_Atomic int *state, int v, uint64_t t_req) {
     pthread_mutex_unlock(&ready_lock);
 }
 
-// Draws and dispatches wait for their required builds while advancing a TAS VM.
+// Native replay and advancing VM TAS wait for the builds their draws and dispatches need.
 // Other sessions use MHGU_PIPE_WAIT_MS per frame to bound waits for cold builds.
 static int64_t wait_budget_ns;
 static uint64_t wait_frame = ~0ull;

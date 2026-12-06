@@ -11,6 +11,7 @@
 #include "tas/boot.h"
 #include "tas/control.h"
 #include "tas/remote.h"
+#include "tas/video.h"
 
 void backend_quit(void);  // (runtime/nvn: vulkan/device.c, backend_null.c)
 
@@ -88,7 +89,7 @@ static void set_fullscreen(bool on) {
 }
 
 void ui_init(void) {
-    if (tas_remote_enabled()) {
+    if (tas_remote_enabled() || tas_video_enabled()) {
         if (!SDL_Init(SDL_INIT_EVENTS)) FATAL("SDL_Init: %s\n", SDL_GetError());
         config_load();
         return;

@@ -43,6 +43,7 @@ runtime process and holds one connection for its lifetime.
 | 8 | Stop | Empty |
 | 9 | Save VM state | UTF-8 absolute directory path, up to 4096 bytes |
 | 10 | Load VM state | UTF-8 absolute directory path, up to 4096 bytes |
+| 13 | Record from the current native replay checkpoint | Empty |
 
 Input uses Switch Npad bits 0–15 and the stick order left X, left Y, right X, right Y.
 Stick values span -32767 to 32767 with Y up. The latest packet becomes eligible at a
@@ -54,6 +55,13 @@ Pause and resume acknowledgements confirm the command was accepted. Poll status 
 when execution reaches the requested state. Export is available while a live session is
 paused after at least one interval. It contains all controller packets applied since boot,
 so replay uses the same initial game save and TAS settings. The reply is capped at 64 MiB.
+
+A native replay that reports `supportsReplayRecording: true` accepts command 13
+while paused with no pending command. It copies the input intervals already
+played into the recording and replies with the updated status at the same
+checkpoint. The session remains paused with live controls and an unlimited
+checkpoint count. Subsequent exports include the copied prefix and the live
+inputs applied after the switch.
 
 A VM launcher that reports `supportsSavestates: true` accepts commands 9 and 10 while
 paused at a checkpoint with no pending command. The launcher resolves the path on the

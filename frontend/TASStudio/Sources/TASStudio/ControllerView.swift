@@ -83,11 +83,13 @@ struct ControllerView: View {
                 .font(.caption.monospaced())
                 .accessibilityHidden(true)
             TextField(axis, value: value, format: .number.grouping(.never))
+                .modifier(EndEditingOnSubmit())
                 .labelsHidden()
                 .multilineTextAlignment(.trailing)
                 .monospacedDigit()
                 .frame(width: 56)
                 .accessibilityLabel("\(stick) \(axis) raw value")
+                .help("Return applies the stick value. Escape leaves the field.")
             Stepper("Adjust \(stick) \(axis) by one", value: value, in: -limit...limit)
                 .labelsHidden()
         }

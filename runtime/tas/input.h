@@ -13,6 +13,8 @@ void tas_input_latch_live(const InputPacket *input);
 void tas_input_finish_recording(void);
 // Frontend sessions spool their live input for exporting a snapshot while paused.
 void tas_input_enable_export(void);
+// Seed a new recording with the intervals already played by a paused replay.
+const char *tas_input_record_from_replay(uint32_t intervals);
 bool tas_input_can_export(void);
 const char *tas_input_copy_movie(uint8_t **data, uint32_t *size);
 void tas_input_observe_npad(const uint8_t *state);

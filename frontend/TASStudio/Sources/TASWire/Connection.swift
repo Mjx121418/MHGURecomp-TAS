@@ -8,6 +8,7 @@ import Glibc
 private enum Command: UInt8 {
     case state = 1, frame, pause, resume, step, input, export, stop
     case saveState, loadState
+    case recordFromHere = 13
 }
 
 private enum Reply: UInt8 {
@@ -101,7 +102,15 @@ public final class TASConnection {
     }
 
     public func state() throws -> SessionState {
-        let (kind, body) = try exchange(.state)
+        try readState(.state)
+    }
+
+    public func recordFromHere() throws -> SessionState {
+        try readState(.recordFromHere)
+    }
+
+    private func readState(_ command: Command) throws -> SessionState {
+        let (kind, body) = try exchange(command)
         guard kind == .state else { throw ProtocolError.invalidMessage("Expected session state.") }
         return try JSONDecoder().decode(SessionState.self, from: body)
     }
@@ -153,15 +162,10 @@ public final class TASConnection {
 
     public func exportMovie() throws -> Data {
         let (kind, body) = try exchange(.export)
-        guard kind == .movie, body.count >= 16, body.prefix(8) == Data("MHGUTAS1".utf8) else {
+        guard kind == .movie else {
             throw ProtocolError.invalidMessage("Expected an MHGUTAS1 movie.")
         }
-        let count = Int(UInt32(littleEndian: body.withUnsafeBytes {
-            $0.loadUnaligned(fromByteOffset: 8, as: UInt32.self)
-        }))
-        guard count > 0, body.count == 16 + count * 24 else {
-            throw ProtocolError.invalidMessage("Invalid movie interval count.")
-        }
+        _ = try InputMovie.intervalCount(header: body.prefix(16), byteCount: UInt64(body.count))
         return body
     }
 }

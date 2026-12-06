@@ -23,6 +23,7 @@ final class StudioModel: ObservableObject {
     @Published private(set) var preview: CGImage?
     @Published private(set) var previewNumber: UInt64 = 0
     @Published private(set) var active = false
+    @Published private(set) var exportingVideo = false
     @Published private(set) var transferringState = false
     @Published private(set) var input = ControllerInput()
     @Published private(set) var latchedButtons: UInt16 = 0
@@ -47,16 +48,8 @@ final class StudioModel: ObservableObject {
         }
     }
 
-    func pickExecutable() {
-        let picker = NSOpenPanel()
-        picker.title = "Choose the MHGURecomp executable"
-        picker.prompt = "Launch"
-        picker.canChooseDirectories = false
-        picker.treatsFilePackagesAsDirectories = true
-        if picker.runModal() == .OK, let url = picker.url { launch(url) }
-    }
-
-    func launch(_ executable: URL, environment: [String: String] = ProcessInfo.processInfo.environment) {
+    func launch(_ executable: URL, environment: [String: String] = ProcessInfo.processInfo.environment,
+                isolateSave: Bool = false, startReplay: Bool = false, video: VideoOutput? = nil) {
         guard !active else { return }
         guard FileManager.default.isExecutableFile(atPath: executable.path) else {
             message = "Choose an executable MHGURecomp build."
@@ -67,15 +60,17 @@ final class StudioModel: ObservableObject {
         preview = nil
         previewNumber = 0
         active = true
+        exportingVideo = video != nil
         hasError = false
-        message = "Starting the game…"
+        message = exportingVideo ? "Exporting video…" : "Starting the game…"
         keys.removeAll()
         latchedButtons = 0
         stickValues = [0, 0, 0, 0]
         pad = ControllerInput()
         input = ControllerInput()
         lastSent = input
-        driver.start(executable: executable, environment: environment) { [weak self] event in self?.receive(event) }
+        driver.start(executable: executable, environment: environment, isolateSave: isolateSave,
+                     startReplay: startReplay, video: video) { [weak self] event in self?.receive(event) }
     }
 
     private func receive(_ event: LocalSession.Event) {
@@ -97,15 +92,21 @@ final class StudioModel: ObservableObject {
         case let .error(text):
             message = text
             hasError = true
+        case let .video(url):
+            message = "Exported \(url.lastPathComponent)."
         case let .exit(status):
+            let wasExporting = exportingVideo
+            exportingVideo = false
             active = false
+            transferringState = false
             session = nil
             resetKeys()
             if let status, status != 0 {
                 message = "Game exited with status \(status). See the game’s terminal output."
                 hasError = true
             } else if !hasError {
-                message = "Session ended."
+                if !wasExporting { message = "Session ended." }
+                else if message == "Exporting video…" { message = "Video export cancelled." }
             }
         }
     }
@@ -132,6 +133,22 @@ final class StudioModel: ObservableObject {
     }
 
     func stop(completion: (() -> Void)? = nil) { driver.stop(completion: completion) }
+
+    func recordFromHere() {
+        guard !transferringState, session?.canRecordFromHere == true else { return }
+        transferringState = true
+        driver.send { [weak self] connection in
+            defer { DispatchQueue.main.async { self?.transferringState = false } }
+            let state = try connection.recordFromHere()
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.session = state
+                self.adoptInput(from: state)
+                self.message = "Recording from checkpoint \(state.checkpoint)."
+                self.hasError = false
+            }
+        }
+    }
 
     func saveState() {
         guard canUseSavestates else { return }
@@ -240,9 +257,15 @@ final class StudioModel: ObservableObject {
             updateInput()
             return true
         }
-        guard active, !(event.window?.firstResponder is NSTextView),
-              NSApp.modalWindow == nil,
+        guard NSApp.modalWindow == nil,
               event.modifierFlags.intersection([.command, .control, .option]).isEmpty else { return false }
+        if let window = event.window, let editor = window.firstResponder as? NSTextView {
+            // Let the input method handle Escape while composing text.
+            guard down, code == 53, !event.isARepeat, editor.isFieldEditor, !editor.hasMarkedText() else { return false }
+            if !window.makeFirstResponder(nil) { window.endEditing(for: nil) }
+            return true
+        }
+        guard active else { return false }
         if code == 35 || code == 45 { // P / N
             if down && !event.isARepeat {
                 if code == 35 { playPause() } else { step(1) }

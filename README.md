@@ -349,12 +349,34 @@ Build the game normally, then launch the SwiftUI frontend from the repository ro
 Xcode's Swift toolchain. TAS Studio requires macOS 13 or newer.
 
 ```bash
-swift run --package-path frontend/TASStudio TASStudio "$PWD/build/mhgurecomp"
+swift run --package-path frontend/TASStudio TASStudio
 ```
 
-Omit the executable path to choose a build in the app. Keep `MHGU_SAVE_DIR` set to a
-working copy of the starting save when launching a TAS session. The game runs in its own
-process. The studio shows its preview, on-screen controller, and the read-only checkpoint
+Choose **Native** or **VM** in the launcher. A native session can start a new recording
+or replay an `MHGUTAS1` movie. Choose a game executable, its game data if stored elsewhere,
+and a starting save if needed. The launcher copies `save_0/system` and the optional
+`system_backup` into a temporary working directory for the session. Keep the original
+starting save alongside exported movies for later replay.
+
+For a native replay, **Pause After Frames** counts recorded input intervals. Leave it
+blank to play the whole movie or enter `0` to pause before the first input. At a paused
+checkpoint, **Record from Here** enables live control and keeps the replayed portion as the
+prefix of the new recording. Export the result with **Export Movie**. A branched movie
+replays from the same starting save and TAS settings as the source movie.
+
+Native replay waits for shader and pipeline builds needed by its draws and dispatches.
+For video export, build the native runtime with `make -j2 build/mhgurecomp build/mhgugame.dylib`
+on macOS and select the rebuilt `build/mhgurecomp` in the launcher. Enable
+**Export MP4**, choose **Export Video**, and pick a new `.mp4` path.
+The game replays to the selected frame interval or the end of the movie and streams its
+full-resolution presented frames and game audio to FFmpeg. The MP4 contains H.264 video
+and 48 kHz stereo AAC audio on the same virtual timeline. FFmpeg must have the `libx264`
+and `aac` encoders. Put it on `PATH` or set `MHGU_TAS_FFMPEG` to its executable path. The launcher publishes
+the MP4 once the replay and encoder both finish successfully.
+
+You can also pass a game executable or a signed VM launcher as a positional argument
+to start it directly with the environment supplied on the command line. The game runs
+in its own process. The studio shows its preview, on-screen controller, and the read-only checkpoint
 inspector. Click or drag in either stick pad to set its position. Enter a raw value
 from -32767 to 32767 in an X or Y field and press Return for precise adjustment.
 Use the toolbar to pause, resume, or step a specified number of frames. **P**
@@ -439,6 +461,10 @@ Reuse the same runtime image when switching saves.
 MHGU_TAS_VZ_SAVE_DIR="/absolute/path/to/save" \
   swift run --package-path frontend/TASStudio TASStudio "$launcher"
 ```
+
+To use the launch form, run TAS Studio without the executable argument and choose **VM**.
+**New Recording** takes the signed launcher, three VM images, and an optional starting save.
+**Load Snapshot** reads the original image paths from the chosen snapshot's manifest.
 
 TAS Studio's launcher copies the files into guest RAM before gameplay starts.
 In-game saves update the guest copy. Use a VM savestate to keep it across

@@ -4,10 +4,11 @@
 #include "../rt.h"
 #include "clock.h"
 #include "control.h"
+#include "input.h"
 
 typedef enum { STARTING, PAUSED, RUNNING, STEPPING, FINISHED } ControlMode;
 
-static bool enabled;
+static bool enabled, live_mode;
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t changed = PTHREAD_COND_INITIALIZER;
 static ControlMode mode = STARTING;
@@ -17,7 +18,11 @@ static InputPacket live_input, requested_input;
 static uint64_t run_start_tick, run_start_ns;
 static uint64_t current_checkpoint, checkpoint_limit;
 
-void tas_control_enable(void) { enabled = true; }
+void tas_control_enable(bool live, uint64_t limit) {
+    live_mode = live;
+    checkpoint_limit = limit;
+    enabled = true;
+}
 bool tas_control_enabled(void) { return enabled; }
 
 void tas_control_set_input(InputPacket input) {
@@ -54,9 +59,24 @@ TasControlStatus tas_control_status(void) {
     static const char *const names[] = {"starting", "paused", "running", "stepping", "finished"};
     pthread_mutex_lock(&lock);
     TasControlStatus result = {names[mode], current_checkpoint, checkpoint_limit,
-                               pending != TAS_CONTROL_NONE, live_input};
+                               pending != TAS_CONTROL_NONE, live_mode, live_input};
     pthread_mutex_unlock(&lock);
     return result;
+}
+
+const char *tas_control_record_from_here(void) {
+    pthread_mutex_lock(&lock);
+    const char *error = "Pause a replay before starting a new recording.";
+    if (mode == PAUSED && !live_mode && pending == TAS_CONTROL_NONE) {
+        error = tas_input_record_from_replay((uint32_t)(current_checkpoint - 1));
+        if (!error) {
+            live_mode = true;
+            checkpoint_limit = UINT64_MAX;
+            LOG("[tas] recording live input from checkpoint %" PRIu64 "\n", current_checkpoint);
+        }
+    }
+    pthread_mutex_unlock(&lock);
+    return error;
 }
 
 static void pause_at(uint64_t checkpoint, uint64_t tick) {
@@ -89,11 +109,10 @@ void tas_control_pace(uint64_t tick) {
     }
 }
 
-bool tas_control_advance(uint64_t checkpoint, uint64_t tick, uint64_t limit, InputPacket *input) {
+bool tas_control_advance(uint64_t checkpoint, uint64_t tick, InputPacket *input, bool *live) {
     pthread_mutex_lock(&lock);
     current_checkpoint = checkpoint;
-    checkpoint_limit = limit;
-    if (mode == STARTING || (mode == STEPPING && checkpoint == target) || (mode != PAUSED && checkpoint == limit))
+    if (mode == STARTING || (mode == STEPPING && checkpoint == target) || (mode != PAUSED && checkpoint == checkpoint_limit))
         pause_at(checkpoint, tick);
 
     for (;;) {
@@ -105,7 +124,7 @@ bool tas_control_advance(uint64_t checkpoint, uint64_t tick, uint64_t limit, Inp
         TasControlCommand command = pending;
         switch (command) {
         case TAS_CONTROL_STEP:
-            if (step_frames > limit - checkpoint) LOG("[tas] step exceeds the remaining checkpoints\n");
+            if (step_frames > checkpoint_limit - checkpoint) LOG("[tas] step exceeds the remaining checkpoints\n");
             else {
                 target = checkpoint + step_frames;
                 mode = STEPPING;
@@ -116,7 +135,7 @@ bool tas_control_advance(uint64_t checkpoint, uint64_t tick, uint64_t limit, Inp
             if (mode != PAUSED) pause_at(checkpoint, tick);
             break;
         case TAS_CONTROL_RESUME:
-            if (checkpoint == limit) LOG("[tas] no more checkpoints\n");
+            if (checkpoint == checkpoint_limit) LOG("[tas] no more checkpoints\n");
             else {
                 mode = RUNNING;
                 run_start_tick = tick;
@@ -129,7 +148,8 @@ bool tas_control_advance(uint64_t checkpoint, uint64_t tick, uint64_t limit, Inp
         pending = TAS_CONTROL_NONE;
         if (mode != PAUSED) {
             // Use the request's packet for each stepped frame and the first resumed frame.
-            if (input) *input = mode == STEPPING || command == TAS_CONTROL_RESUME ? requested_input : live_input;
+            *live = live_mode;
+            if (live_mode) *input = mode == STEPPING || command == TAS_CONTROL_RESUME ? requested_input : live_input;
             pthread_mutex_unlock(&lock);
             return true;
         }

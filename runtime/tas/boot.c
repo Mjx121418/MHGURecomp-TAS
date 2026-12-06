@@ -11,6 +11,7 @@
 #include "kernel.h"
 #include "remote.h"
 #include "trace.h"
+#include "video.h"
 
 static struct {
     void (*boot)(const char *);
@@ -24,18 +25,17 @@ bool tas_boot_configure(void) {
     const char *script = getenv("MHGU_TAS_INPUT_SCRIPT");
     const char *record = getenv("MHGU_TAS_RECORD_INPUT");
     const char *value = getenv("MHGU_TAS_BOOT_CHECKPOINTS");
-    const char *interactive = getenv("MHGU_TAS_INTERACTIVE");
-    if (interactive && strcmp(interactive, "0")) {
-        if (strcmp(interactive, "1")) FATAL("MHGU_TAS_INTERACTIVE must be 0 or 1\n");
-        tas_control_enable();
-    }
+    const char *interactive_env = getenv("MHGU_TAS_INTERACTIVE");
+    bool interactive = interactive_env && strcmp(interactive_env, "0");
+    if (interactive && strcmp(interactive_env, "1")) FATAL("MHGU_TAS_INTERACTIVE must be 0 or 1\n");
+    tas_video_configure(script && !interactive);
     if (record) {
-        if (!tas_control_enabled() || script)
+        if (!interactive || script)
             FATAL("MHGU_TAS_RECORD_INPUT requires MHGU_TAS_INTERACTIVE=1 with live input\n");
         tas_input_begin_recording(record);
     }
     if (script) probe.input_intervals = tas_input_load(script);
-    if (!value && !script && !tas_control_enabled()) return false;
+    if (!value && !script && !interactive) return false;
     const char *epoch = getenv("MHGU_TAS_UNIX_EPOCH");
     if (epoch) {
         errno = 0;
@@ -46,20 +46,26 @@ bool tas_boot_configure(void) {
         probe.unix_epoch = (int64_t)seconds;
     }
     probe.checkpoints = script ? (uint64_t)probe.input_intervals + 1 : 0;
-    if (!value) return true;
-    errno = 0;
-    char *end;
-    uint64_t count = strtoull(value, &end, 10);
-    if (errno || *value < '0' || *value > '9' || *end || !count)
-        FATAL("MHGU_TAS_BOOT_CHECKPOINTS must be a positive checkpoint count\n");
-    if (script && count > probe.checkpoints)
-        FATAL("TAS input: script supplies at most %" PRIu64 " checkpoints\n", probe.checkpoints);
-    probe.checkpoints = count;
+    if (value) {
+        errno = 0;
+        char *end;
+        uint64_t count = strtoull(value, &end, 10);
+        if (errno || *value < '0' || *value > '9' || *end || !count)
+            FATAL("MHGU_TAS_BOOT_CHECKPOINTS must be a positive checkpoint count\n");
+        if (script && count > probe.checkpoints)
+            FATAL("TAS input: script supplies at most %" PRIu64 " checkpoints\n", probe.checkpoints);
+        probe.checkpoints = count;
+    }
+    if (interactive) tas_control_enable(!script, probe.checkpoints ? probe.checkpoints : UINT64_MAX);
     return true;
 }
 
 bool tas_boot_live_input(void) {
     return tas_control_enabled() && !probe.input_intervals;
+}
+
+bool tas_boot_replaying(void) {
+    return probe.input_intervals && !tas_control_status().live;
 }
 
 static void check(TasSchedResult result, const char *operation) {
@@ -102,20 +108,22 @@ static void *run_probe(void *unused) {
     probe.boot(probe.game_dir);
     uint64_t limit = probe.checkpoints ? probe.checkpoints : UINT64_MAX;
     uint64_t checkpoint = 0;
+    uint64_t tick;
     for (;;) {
-        uint64_t tick = next_boundary();
+        tick = next_boundary();
         checkpoint++;
         LOG("[tas] checkpoint %" PRIu64 " tick %" PRIu64 "\n", checkpoint, tick);
         if (trace_path) tas_trace_checkpoint(checkpoint, tick);
         tas_remote_checkpoint(checkpoint, tick);
         if (interactive) {
             InputPacket input;
-            if (!tas_control_advance(checkpoint, tick, limit, live ? &input : NULL)) break;
+            if (!tas_control_advance(checkpoint, tick, &input, &live)) break;
             if (live) tas_input_latch_live(&input);
         } else if (checkpoint == limit) break;
-        if (probe.input_intervals) tas_input_select((uint32_t)(checkpoint - 1));
+        if (!live && probe.input_intervals) tas_input_select((uint32_t)(checkpoint - 1));
     }
     tas_input_finish_recording();
+    if (tas_video_enabled()) tas_video_finish(tick);
     tas_input_report();
     if (trace_path) tas_trace_close(checkpoint);
     if (interactive) tas_control_finish();

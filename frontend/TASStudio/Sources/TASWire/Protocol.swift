@@ -33,12 +33,14 @@ public struct SessionState: Decodable, Sendable {
     public let sticks: [Int16]
     public let inspection: CheckpointState?
     public let supportsSavestates: Bool?
+    public let supportsReplayRecording: Bool?
 
     public var canAdvance: Bool {
         mode == .paused && !pending && (limit == 0 || checkpoint < limit)
     }
 
     public var canUseSavestates: Bool { supportsSavestates == true && mode == .paused && !pending }
+    public var canRecordFromHere: Bool { supportsReplayRecording == true && mode == .paused && !pending }
 }
 
 public struct CheckpointState: Decodable, Sendable {

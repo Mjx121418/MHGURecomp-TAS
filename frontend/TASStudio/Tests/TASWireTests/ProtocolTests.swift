@@ -54,6 +54,103 @@ final class ProtocolTests: XCTestCase {
         XCTAssertFalse(busyState.canUseSavestates)
     }
 
+    func testReplayMovieIntervalCount() throws {
+        var header = Data("MHGUTAS1".utf8) + Data([2, 0, 0, 0, 0, 0, 0, 0])
+        XCTAssertEqual(try InputMovie.intervalCount(header: header, byteCount: 64), 2)
+        XCTAssertThrowsError(try InputMovie.intervalCount(header: header, byteCount: 63))
+        header[12] = 1
+        XCTAssertThrowsError(try InputMovie.intervalCount(header: header, byteCount: 64))
+    }
+
+    @MainActor
+    func testVideoExportReportsMissingRuntimeStream() async throws {
+        let files = FileManager.default
+        let work = files.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try files.createDirectory(at: work, withIntermediateDirectories: false)
+        defer { try? files.removeItem(at: work) }
+        let game = work.appendingPathComponent("game")
+        let encoder = work.appendingPathComponent("ffmpeg")
+        try Data("#!/bin/sh\nexit 0\n".utf8).write(to: game)
+        try Data("#!/bin/sh\n/bin/cat >/dev/null\necho 'No main startcode found.' >&2\nexit 183\n".utf8).write(to: encoder)
+        try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: game.path)
+        try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: encoder.path)
+        let output = try VideoOutput(destination: work.appendingPathComponent("replay.mp4"),
+                                     environment: ["MHGU_TAS_FFMPEG": encoder.path])
+
+        let driver = LocalSession()
+        defer { driver.stop() }
+        let exited = expectation(description: "Game and encoder exit without a video stream")
+        var message: String?
+        driver.start(executable: game, video: output) { event in
+            switch event {
+            case let .error(error): message = error
+            case .exit: exited.fulfill()
+            default: XCTFail("Export without a video stream produced an unexpected event")
+            }
+        }
+        await fulfillment(of: [exited], timeout: 10)
+        XCTAssertTrue(message?.contains("Rebuild MHGURecomp-TAS") == true)
+        XCTAssertFalse(files.fileExists(atPath: output.destination.path))
+    }
+
+    @MainActor
+    func testVideoExportWithNativeRuntime() async throws {
+        var environment = ProcessInfo.processInfo.environment
+        guard environment["MHGU_STUDIO_TEST_RENDERER"] == "1",
+              let executable = environment["MHGU_STUDIO_TEST_GAME"],
+              let save = environment["MHGU_STUDIO_TEST_SAVE"] else {
+            throw XCTSkip("Set MHGU_STUDIO_TEST_RENDERER, MHGU_STUDIO_TEST_GAME, and MHGU_STUDIO_TEST_SAVE to test video export.")
+        }
+        let files = FileManager.default
+        let work = files.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try files.createDirectory(at: work, withIntermediateDirectories: false)
+        defer { try? files.removeItem(at: work) }
+        let movie = work.appendingPathComponent("input.bin")
+        let intervals = 24
+        let header = Data("MHGUTAS1".utf8) + Data([UInt8(intervals), 0, 0, 0, 0, 0, 0, 0])
+        try (header + Data(count: intervals * 24)).write(to: movie)
+        environment["MHGU_SAVE_DIR"] = save
+        environment["MHGU_TAS_INPUT_SCRIPT"] = movie.path
+        environment["MHGU_TAS_BOOT_CHECKPOINTS"] = String(intervals + 1)
+        environment["MHGU_NO_PREBUILD"] = "1"
+        environment.removeValue(forKey: "MHGU_TAS_RECORD_INPUT")
+        environment.removeValue(forKey: "MHGU_TAS_REPLAY_TRACE")
+        let destination = work.appendingPathComponent("replay.mp4")
+        let output = try VideoOutput(destination: destination, environment: environment)
+        let driver = LocalSession()
+        defer { driver.stop() }
+        let exited = expectation(description: "Native replay and FFmpeg exit")
+        var completed: URL?
+        var error: String?
+        driver.start(executable: URL(fileURLWithPath: executable), environment: environment,
+                     isolateSave: true, video: output) { event in
+            switch event {
+            case let .video(url): completed = url
+            case let .error(message): error = message
+            case .exit: exited.fulfill()
+            default: XCTFail("Video export unexpectedly started an interactive session")
+            }
+        }
+        await fulfillment(of: [exited], timeout: 120)
+        XCTAssertNil(error)
+        XCTAssertEqual(completed, destination)
+        let file = try FileHandle(forReadingFrom: destination)
+        defer { try? file.close() }
+        XCTAssertEqual(try file.read(upToCount: 8)?.suffix(4), Data("ftyp".utf8))
+
+        let decoder = Process()
+        let pcm = Pipe()
+        decoder.executableURL = output.ffmpeg
+        decoder.arguments = ["-v", "error", "-nostdin", "-i", destination.path,
+                             "-map", "0:a:0", "-frames:a", "1", "-f", "s16le", "pipe:1"]
+        decoder.standardOutput = pcm
+        try decoder.run()
+        let samples = try pcm.fileHandleForReading.readToEnd()
+        decoder.waitUntilExit()
+        XCTAssertEqual(decoder.terminationStatus, 0)
+        XCTAssertFalse(samples?.isEmpty ?? true)
+    }
+
     func testSavestateKeepsLongerReplyTimeout() throws {
         let listener = try TASListener()
         let token = "01234567890123456789012345678901"
@@ -128,6 +225,7 @@ final class ProtocolTests: XCTestCase {
             case let .frame(next): preview = next
             case let .error(message): errorMessage = message
             case let .exit(status): exitStatus = status
+            case .video: XCTFail("Interactive test unexpectedly exported a video")
             }
         }
 

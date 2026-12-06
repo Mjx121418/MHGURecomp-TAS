@@ -3,6 +3,7 @@
 #include <string.h>
 
 #include "../rt.h"
+#include "boot.h"
 #include "remote.h"
 
 #ifndef _WIN32
@@ -17,20 +18,19 @@
 #endif
 
 #include "../nvn/nvn.h"
-#include "boot.h"
 #include "control.h"
 #include "input.h"
 #include "trace.h"
 
 // See docs/TAS-FRONTEND-PROTOCOL.md. One socket worker owns all transport I/O.
 enum { CMD_STATE = 1, CMD_FRAME, CMD_PAUSE, CMD_RESUME, CMD_STEP, CMD_INPUT, CMD_EXPORT, CMD_STOP };
-enum { CMD_SNAPSHOT_READY = 11, CMD_STARTING_SAVE = 12, VM_PORT = 4053 };
+enum { CMD_SNAPSHOT_READY = 11, CMD_STARTING_SAVE = 12, CMD_RECORD_FROM_HERE = 13, VM_PORT = 4053 };
 enum { REPLY_OK = 0x80, REPLY_ERROR, REPLY_STATE, REPLY_FRAME, REPLY_MOVIE };
 enum { FRAME_HEADER = 17, FRAME_WIDTH = 960, FRAME_MAX_BYTES = 32 << 20, CHECKPOINT_MAX_BYTES = 8192 };
 enum { VM_WRITE_CHUNK = 16 << 10 };
 static const char wire_magic[] = "MHGUTAS1-UI";
 
-static bool enabled, live, vm_transport;
+static bool enabled, vm_transport;
 static char token[32];
 static pthread_mutex_t snapshots = PTHREAD_MUTEX_INITIALIZER;
 static char checkpoint_json[CHECKPOINT_MAX_BYTES] = "null";
@@ -98,7 +98,7 @@ bool tas_remote_wait_for_frame(void) {
 }
 
 bool tas_remote_wait_for_shader_build(void) {
-    if (!vm_transport) return false;
+    if (!vm_transport) return tas_boot_replaying();
     const char *mode = tas_control_status().mode;
     return !strcmp(mode, "running") || !strcmp(mode, "stepping");
 }
@@ -185,10 +185,11 @@ static bool send_state(int socket_fd) {
                      ",\"pending\":%s,\"live\":%s,\"canExport\":%s,"
                      "\"buttons\":%" PRIu64 ",\"sticks\":[%d,%d,%d,%d],\"inspection\":%s%s}",
                      state.mode, state.checkpoint, state.limit == UINT64_MAX ? 0 : state.limit,
-                     state.pending ? "true" : "false", live ? "true" : "false",
+                     state.pending ? "true" : "false", state.live ? "true" : "false",
                      tas_input_can_export() ? "true" : "false", state.input.buttons,
                      state.input.sticks[0], state.input.sticks[1], state.input.sticks[2], state.input.sticks[3], inspection,
-                     vm_transport ? ",\"supportsSavestates\":true" : "");
+                     vm_transport ? ",\"supportsSavestates\":true" :
+                     !state.live ? ",\"supportsReplayRecording\":true" : "");
     if (n < 0 || (size_t)n >= sizeof body) return fail(socket_fd, "Could not serialize the checkpoint.");
     return reply(socket_fd, REPLY_STATE, body, (uint32_t)n);
 }
@@ -208,7 +209,7 @@ static bool send_frame(int socket_fd, uint64_t last) {
 
 static bool send_movie(int socket_fd) {
     TasControlStatus state = tas_control_status();
-    if (!live || strcmp(state.mode, "paused") || state.pending)
+    if (!state.live || strcmp(state.mode, "paused") || state.pending)
         return fail(socket_fd, "Pause a live session before exporting.");
     uint8_t *data;
     uint32_t size;
@@ -220,7 +221,7 @@ static bool send_movie(int socket_fd) {
 }
 
 static bool set_input(int socket_fd, const uint8_t *data) {
-    if (!live) return fail(socket_fd, "This session is playing recorded input.");
+    if (!tas_control_status().live) return fail(socket_fd, "This session is playing recorded input.");
     InputPacket input = {.buttons = (uint16_t)data[0] << 8 | data[1]};
     for (unsigned i = 0; i < 4; i++) {
         uint16_t wire = (uint16_t)data[2 + 2 * i] << 8 | data[3 + 2 * i];
@@ -236,15 +237,21 @@ static bool command(int socket_fd, uint8_t kind, uint32_t size, const uint8_t *d
     static const uint8_t lengths[] = {
         [CMD_STATE] = 0, [CMD_FRAME] = 8, [CMD_PAUSE] = 0, [CMD_RESUME] = 0,
         [CMD_STEP] = 4, [CMD_INPUT] = 10, [CMD_EXPORT] = 0, [CMD_STOP] = 0,
-        [CMD_SNAPSHOT_READY] = 0
+        [CMD_SNAPSHOT_READY] = 0, [CMD_RECORD_FROM_HERE] = 0
     };
-    if (!kind || (kind > CMD_STOP && kind != CMD_SNAPSHOT_READY) || size != lengths[kind])
+    if (!kind || (kind > CMD_STOP && kind != CMD_SNAPSHOT_READY && kind != CMD_RECORD_FROM_HERE) ||
+        size != lengths[kind])
         return fail(socket_fd, "Invalid command or payload length.");
     switch (kind) {
     case CMD_STATE: return send_state(socket_fd);
     case CMD_FRAME: return send_frame(socket_fd, get_u64(data));
     case CMD_INPUT: return set_input(socket_fd, data);
     case CMD_EXPORT: return send_movie(socket_fd);
+    case CMD_RECORD_FROM_HERE: {
+        if (vm_transport) return fail(socket_fd, "Recording from a replay requires a native session.");
+        const char *error = tas_control_record_from_here();
+        return error ? fail(socket_fd, error) : send_state(socket_fd);
+    }
     case CMD_SNAPSHOT_READY: {
         if (!vm_transport) return fail(socket_fd, "The runtime has no VM snapshot backend.");
         TasControlStatus state = tas_control_status();
@@ -421,8 +428,7 @@ void tas_remote_start(void) {
     const char *vsock = getenv("MHGU_TAS_VM_VSOCK");
     if (!env_port && !vsock) return;
     if (!tas_control_enabled()) FATAL("TAS frontend requires an interactive session\n");
-    live = tas_boot_live_input();
-    if (live) tas_input_enable_export();
+    if (tas_boot_live_input()) tas_input_enable_export();
     void *(*worker_main)(void *) = serve;
     int socket_fd;
     if (vsock) {
@@ -453,7 +459,7 @@ bool tas_remote_is_vm(void) { return false; }
 void tas_remote_checkpoint(uint64_t index, uint64_t tick) { (void)index; (void)tick; }
 bool tas_remote_frame_due(void) { return false; }
 bool tas_remote_wait_for_frame(void) { return false; }
-bool tas_remote_wait_for_shader_build(void) { return false; }
+bool tas_remote_wait_for_shader_build(void) { return tas_boot_replaying(); }
 void tas_remote_publish_frame(uint64_t number, uint32_t width, uint32_t height,
                               bool bgra, bool flip_y, const void *pixels) {
     (void)number; (void)width; (void)height; (void)bgra; (void)flip_y; (void)pixels;

@@ -7,6 +7,7 @@ package final class LocalSession {
         case state(SessionState)
         case frame(PreviewFrame)
         case error(String)
+        case video(URL)
         case exit(Int32?)
     }
 
@@ -17,36 +18,66 @@ package final class LocalSession {
     private var observer: ((Event) -> Void)?
     private var finishCallbacks: [() -> Void] = []
     private var lastFrame: UInt64 = 0
+    private var workingSaveDirectory: URL?
+    private var startReplay = false
+    private var pendingVideo: PendingVideo?
+    private var videoCancelled = false
 
     package init() {}
 
     package func start(executable: URL, environment: [String: String] = ProcessInfo.processInfo.environment,
+                       isolateSave: Bool = false, startReplay: Bool = false, video: VideoOutput? = nil,
                        observer: @escaping (Event) -> Void) {
         queue.async { [self] in
             guard process == nil else { return }
             self.observer = observer
             do {
-                let listener = try TASListener()
-                let token = UUID().uuidString.replacingOccurrences(of: "-", with: "")
                 let child = Process()
                 child.executableURL = executable
                 child.currentDirectoryURL = executable.deletingLastPathComponent()
                 var environment = environment
+                if isolateSave {
+                    let files = FileManager.default
+                    let work = files.temporaryDirectory.appendingPathComponent("MHGUTAS-\(UUID())", isDirectory: true)
+                    try files.createDirectory(at: work, withIntermediateDirectories: false,
+                                              attributes: [.posixPermissions: 0o700])
+                    workingSaveDirectory = work
+                    let save = work.appendingPathComponent("save", isDirectory: true)
+                    let slot = save.appendingPathComponent("save_0", isDirectory: true)
+                    try files.createDirectory(at: slot, withIntermediateDirectories: true)
+                    if let source = environment["MHGU_SAVE_DIR"] {
+                        let sourceSlot = URL(fileURLWithPath: source, isDirectory: true).appendingPathComponent("save_0")
+                        let system = sourceSlot.appendingPathComponent("system").resolvingSymlinksInPath()
+                        try files.copyItem(at: system, to: slot.appendingPathComponent("system"))
+                        let backup = sourceSlot.appendingPathComponent("system_backup").resolvingSymlinksInPath()
+                        if files.fileExists(atPath: backup.path) {
+                            try files.copyItem(at: backup, to: slot.appendingPathComponent("system_backup"))
+                        }
+                    }
+                    environment["MHGU_SAVE_DIR"] = save.path
+                }
+                child.terminationHandler = { [weak self] child in
+                    guard let self else { return }
+                    self.queue.async { self.didExit(child) }
+                }
+                if let video {
+                    try startVideo(video, child: child, environment: environment)
+                    return
+                }
+                let listener = try TASListener()
+                let token = UUID().uuidString.replacingOccurrences(of: "-", with: "")
                 environment["MHGU_TAS_INTERACTIVE"] = "1"
                 environment["MHGU_TAS_FRONTEND_PORT"] = String(listener.port)
                 environment["MHGU_TAS_FRONTEND_HOST"] = "127.0.0.1"
                 environment["MHGU_TAS_FRONTEND_TOKEN"] = token
                 child.environment = environment
-                child.terminationHandler = { [weak self] child in
-                    guard let self else { return }
-                    self.queue.async { self.didExit(child) }
-                }
                 try child.run()
                 process = child
                 let timeout = environment["MHGU_TAS_FRONTEND_CONNECT_TIMEOUT"].flatMap(Int.init) ?? 15
                 connection = try listener.accept(token: token, timeout: min(max(timeout, 1), 300),
                                                  whileRunning: { child.isRunning })
                 lastFrame = 0
+                self.startReplay = startReplay
                 let timer = DispatchSource.makeTimerSource(queue: queue)
                 timer.schedule(deadline: .now(), repeating: .milliseconds(25), leeway: .milliseconds(2))
                 timer.setEventHandler { [weak self] in self?.poll() }
@@ -55,8 +86,47 @@ package final class LocalSession {
             } catch {
                 emit(.error(error.localizedDescription))
                 if let process, process.isRunning { process.terminate() }
-                else if process == nil { emit(.exit(nil)) }
+                else if process == nil {
+                    removeWorkingSave()
+                    emit(.exit(nil))
+                }
             }
+        }
+    }
+
+    private func startVideo(_ output: VideoOutput, child: Process, environment: [String: String]) throws {
+        let pipe = Pipe()
+        let video = try PendingVideo(output: output, pipe: pipe)
+        var environment = environment
+        for key in ["MHGU_TAS_INTERACTIVE", "MHGU_TAS_VM_VSOCK", "MHGU_TAS_FRONTEND_PORT"] {
+            environment.removeValue(forKey: key)
+        }
+        environment["MHGU_TAS_VIDEO"] = "1"
+        child.environment = environment
+        child.standardOutput = pipe
+        video.encoder.terminationHandler = { [weak self] encoder in
+            guard let self else { return }
+            self.queue.async {
+                guard self.pendingVideo?.encoder === encoder else { return }
+                if encoder.terminationStatus != 0, let game = self.process, game.isRunning { game.terminate() }
+                self.finishVideoIfExited()
+            }
+        }
+        do {
+            try Data().write(to: video.encoderLog)
+            let log = try FileHandle(forWritingTo: video.encoderLog)
+            defer { try? log.close() }
+            video.encoder.standardError = log
+            try video.encoder.run()
+            try child.run()
+            process = child
+            pendingVideo = video
+            videoCancelled = false
+        } catch {
+            try? pipe.fileHandleForWriting.close()
+            if video.encoder.isRunning { video.encoder.terminate() }
+            try? FileManager.default.removeItem(at: video.work)
+            throw error
         }
     }
 
@@ -97,6 +167,13 @@ package final class LocalSession {
                 finish()
                 return
             }
+            if let video = pendingVideo {
+                videoCancelled = true
+                if process.isRunning { process.terminate() }
+                if video.encoder.isRunning { video.encoder.terminate() }
+                finishVideoIfExited()
+                return
+            }
             stopPolling()
             try? connection?.stop()
             connection = nil
@@ -110,7 +187,12 @@ package final class LocalSession {
     private func poll() {
         guard let connection else { return }
         do {
-            emit(.state(try connection.state()))
+            let state = try connection.state()
+            if startReplay && state.mode == .paused {
+                startReplay = false
+                if state.canAdvance { try connection.resume() }
+            }
+            emit(.state(state))
             if let frame = try connection.frame(after: lastFrame) {
                 lastFrame = frame.number
                 emit(.frame(frame))
@@ -133,11 +215,45 @@ package final class LocalSession {
 
     private func didExit(_ child: Process) {
         guard process === child else { return }
+        if pendingVideo != nil {
+            finishVideoIfExited()
+            return
+        }
         stopPolling()
         process = nil
         connection = nil
+        removeWorkingSave()
         emit(.exit(child.terminationStatus))
         finish()
+    }
+
+    private func finishVideoIfExited() {
+        guard let video = pendingVideo, let game = process, !game.isRunning, !video.encoder.isRunning else { return }
+        let files = FileManager.default
+        if !videoCancelled {
+            do {
+                guard game.terminationStatus == 0, video.encoder.terminationStatus == 0 else {
+                    throw ProtocolError.invalidMessage(video.failureMessage(gameStatus: game.terminationStatus))
+                }
+                let bytes = try video.pending.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+                guard bytes > 0 else { throw ProtocolError.invalidMessage("The export produced no video.") }
+                try files.linkItem(at: video.pending, to: video.output.destination)
+                emit(.video(video.output.destination))
+            } catch { handle(error) }
+        }
+        try? files.removeItem(at: video.work)
+        pendingVideo = nil
+        process = nil
+        removeWorkingSave()
+        emit(.exit(nil))
+        finish()
+    }
+
+    private func removeWorkingSave() {
+        if let workingSaveDirectory {
+            try? FileManager.default.removeItem(at: workingSaveDirectory)
+            self.workingSaveDirectory = nil
+        }
     }
 
     private func finish() {

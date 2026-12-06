@@ -4,8 +4,17 @@ import TASWire
 @MainActor
 struct StudioView: View {
     @ObservedObject var model: StudioModel
+    @State private var launchOptions = LaunchOptions()
 
     var body: some View {
+        if model.active && !model.exportingVideo {
+            sessionView
+        } else {
+            LauncherView(model: model, options: $launchOptions)
+        }
+    }
+
+    private var sessionView: some View {
         VStack(spacing: 0) {
             statusBar
             Divider()
@@ -24,11 +33,6 @@ struct StudioView: View {
         }
         .toolbar {
             ToolbarItemGroup(placement: .automatic) {
-                Button { model.pickExecutable() } label: {
-                    Label("Open Game", systemImage: "folder")
-                }
-                .disabled(model.active)
-
                 Button { model.playPause() } label: {
                     let playing = model.session?.mode == .running || model.session?.mode == .stepping
                     Label(playing ? "Pause" : "Resume", systemImage: playing ? "pause.fill" : "play.fill")
@@ -38,17 +42,26 @@ struct StudioView: View {
 
                 HStack(spacing: 6) {
                     TextField("Frames", value: $model.frameCount, format: .number.grouping(.never))
+                        .modifier(EndEditingOnSubmit())
                         .labelsHidden()
                         .multilineTextAlignment(.trailing)
                         .monospacedDigit()
                         .frame(width: 52)
                         .accessibilityLabel("Number of frames to step")
+                        .help("Return applies the frame count. Escape leaves the field.")
                     Button { model.step(model.frameCount) } label: {
                         Label("Step", systemImage: "forward.frame")
                     }
                     .help("Advance the selected number of frames. N advances one frame.")
                 }
                 .disabled(model.transferringState || model.session?.canAdvance != true)
+
+                if model.session?.supportsReplayRecording == true {
+                    Button { model.recordFromHere() } label: {
+                        Label("Record from Here", systemImage: "record.circle")
+                    }
+                    .disabled(model.transferringState || model.session?.canRecordFromHere != true)
+                }
 
                 if model.session?.supportsSavestates == true {
                     Button { model.saveState() } label: {
@@ -124,6 +137,7 @@ struct StudioView: View {
                 }
             }
             Color.black
+                .aspectRatio(16.0 / 9.0, contentMode: .fit)
                 .overlay {
                     if let preview = model.preview {
                         Image(decorative: preview, scale: 1)
@@ -143,6 +157,17 @@ struct StudioView: View {
                 .overlay {
                     RoundedRectangle(cornerRadius: 8).strokeBorder(.white.opacity(0.12))
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         }
+    }
+}
+
+struct EndEditingOnSubmit: ViewModifier {
+    @FocusState private var editing: Bool
+
+    func body(content: Content) -> some View {
+        content
+            .focused($editing)
+            .onSubmit { editing = false }
     }
 }

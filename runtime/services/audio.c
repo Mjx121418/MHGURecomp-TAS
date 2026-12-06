@@ -11,6 +11,7 @@
 #include "../hle.h"
 #include "../ipc.h"
 #include "../tas/kernel.h"
+#include "../tas/video.h"
 
 typedef struct {
     uint64_t id, origin, samples;
@@ -22,6 +23,10 @@ static uint64_t audio_now(void) {
     uint64_t tick = tas_kernel_now_locked();
     pthread_mutex_unlock(&g_klock);
     return tick;
+}
+
+static void capture_until(uint64_t tick) {
+    if (tas_video_enabled()) tas_video_audio_until(tick);
 }
 
 static uint64_t audio_source_id(bool renderer) {
@@ -139,6 +144,8 @@ typedef struct {
     SplitDest *sdest;
     uint32_t nsdest;
     SDL_AudioStream *stream;
+    float *capture;
+    uint64_t capture_tick;
     FILE *wav;
     uint32_t wav_bytes;
     pthread_t thread;
@@ -148,6 +155,11 @@ typedef struct {
 } Renderer;
 
 static float clampf(float v, float lo, float hi) { return v < lo ? lo : v > hi ? hi : v; }
+
+static void downmix_surround(const float ch[6], float *left, float *right) {
+    *left += 0.707f * ch[2] + 0.251f * ch[3] + 0.707f * ch[4];
+    *right += 0.707f * ch[2] + 0.251f * ch[3] + 0.707f * ch[5];
+}
 
 // One sample of DSP ADPCM at absolute sample index s (frames of 8 bytes: header + 14 nibbles).
 static int16_t adpcm_next(const uint8_t *data, uint64_t size, uint32_t s, const int16_t *coefs, ChanState *cs) {
@@ -998,20 +1010,21 @@ static void render_frame(Renderer *r, float *stereo) {
             for (int c = 0; c < r->sink_inputs && c < 6; c++)
                 if (r->sink_input[c] < f->bufs) ch[c] = f->buf[r->sink_input[c] * N + i] * f->volume;
         float L = ch[0], R = ch[1];
-        if (r->sink_inputs >= 6) {
-            L += 0.707f * ch[2] + 0.251f * ch[3] + 0.707f * ch[4];
-            R += 0.707f * ch[2] + 0.251f * ch[3] + 0.707f * ch[5];
-        }
+        if (r->sink_inputs >= 6) downmix_surround(ch, &L, &R);
         stereo[i * 2] = clampf(L / 32768.f, -1, 1);
         stereo[i * 2 + 1] = clampf(R / 32768.f, -1, 1);
     }
 }
 
 // Output gain: menu volume times MHGU_AUDIO_GAIN (applied live).
-static void apply_gain(SDL_AudioStream *st) {
+static float output_gain(void) {
     static double env = -1;
     if (env < 0) env = getenv("MHGU_AUDIO_GAIN") ? atof(getenv("MHGU_AUDIO_GAIN")) : 1.0;
-    float g = (float)(env * 1.0);
+    return (float)env;
+}
+
+static void apply_gain(SDL_AudioStream *st) {
+    float g = output_gain();
     if (st && SDL_GetAudioStreamGain(st) != g) SDL_SetAudioStreamGain(st, g);
 }
 
@@ -1058,9 +1071,15 @@ static void renderer_controlled_tick(void *context) {
     Renderer *r = context;
     float out[2 * 4096];
     uint32_t frame_bytes = r->sample_count * 2 * sizeof(float);
-    bool playing = renderer_mix_frame(r, out, frame_bytes);
-    controlled_playback(r->stream, out, frame_bytes, (uint64_t)r->sample_rate * 2 * sizeof(float));
-    renderer_write_wav(r, out, frame_bytes, playing);
+    if (r->capture) {
+        uint64_t tick = audio_now();
+        tas_video_audio_until(tick);
+        r->capture_tick = tick;
+    }
+    float *samples = r->capture ? r->capture : out;
+    bool playing = renderer_mix_frame(r, samples, frame_bytes);
+    controlled_playback(r->stream, samples, frame_bytes, (uint64_t)r->sample_rate * 2 * sizeof(float));
+    renderer_write_wav(r, samples, frame_bytes, playing);
     renderer_schedule(r);
     audio_signal(r->event);
 }
@@ -1401,6 +1420,12 @@ static void renderer_open_output(Renderer *r) {
         r->wav = fopen(getenv("MHGU_AUDIO_WAV"), "wb");
         if (r->wav) wav_header(r->wav, 0);
     }
+    if (tas_video_enabled()) {
+        r->capture = malloc(r->sample_count * 2 * sizeof(float));
+        if (!r->capture) FATAL("TAS video: could not allocate an audio renderer buffer\n");
+        r->capture_tick = TAS_NEVER;
+        return;
+    }
     if (getenv("MHGU_NO_AUDIO") && strcmp(getenv("MHGU_NO_AUDIO"), "0")) return;
     if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) { LOG("[audren] SDL audio init failed: %s\n", SDL_GetError()); return; }
     SDL_AudioSpec spec = {SDL_AUDIO_F32, 2, (int)r->sample_rate};
@@ -1419,7 +1444,13 @@ static void audio_renderer(Service *s, IpcReq *req, IpcResp *resp) {
     case 3: OUT(uint32_t, 0) = r->state; resp_size(resp, 4); break;
     case 4: case 10: request_update(r, req, resp); break;
     case 5: r->state = 0; break;
-    case 6: r->state = 1; break;
+    case 6:
+        if (r->capture) {
+            tas_video_audio_until(audio_now());
+            r->capture_tick = TAS_NEVER;
+        }
+        r->state = 1;
+        break;
     case 7: resp->copy_handles[resp->ncopy++] = r->event_r; break;
     case 8: break;
     case 9: OUT(uint32_t, 0) = 100; resp_size(resp, 4); break;
@@ -1528,6 +1559,79 @@ typedef struct AudioOut {
 static Renderer *g_rens[8];
 static AudioOut *g_outs[8];
 static pthread_mutex_t g_track_lock = PTHREAD_MUTEX_INITIALIZER;
+
+typedef struct {
+    const void *samples;
+    uint64_t origin, first, count;
+    uint32_t rate, channels;
+    bool pcm16;
+} CaptureAudio;
+
+static void capture_stereo(const CaptureAudio *source, uint64_t index, float out[2]) {
+    if (!source->pcm16) {
+        const float *samples = source->samples;
+        out[0] = samples[index * 2];
+        out[1] = samples[index * 2 + 1];
+        return;
+    }
+    const uint8_t *pcm = source->samples;
+    int16_t samples[6];
+    memcpy(samples, pcm + index * source->channels * sizeof samples[0], source->channels * sizeof samples[0]);
+    float left = samples[0], right = samples[source->channels == 1 ? 0 : 1];
+    if (source->channels == 6) {
+        float ch[6] = {left, right, samples[2], samples[3], samples[4], samples[5]};
+        downmix_surround(ch, &left, &right);
+    }
+    out[0] = left / 32768.f;
+    out[1] = right / 32768.f;
+}
+
+static void capture_mix_source(const CaptureAudio *source, float *out, uint32_t frames, uint64_t tick) {
+    const uint64_t step = TAS_TICK_HZ / TAS_VIDEO_AUDIO_RATE;
+    for (uint32_t i = 0; i < frames; i++, tick += step) {
+        if (tick < source->origin) continue;
+        unsigned __int128 phase = (unsigned __int128)(tick - source->origin) * source->rate;
+        uint64_t cursor = (uint64_t)(phase / TAS_TICK_HZ);
+        if (cursor < source->first) continue;
+        uint64_t index = cursor - source->first;
+        if (index >= source->count) break;
+        float sample[2];
+        capture_stereo(source, index, sample);
+        uint32_t fraction = (uint32_t)(phase % TAS_TICK_HZ);
+        if (fraction && index + 1 < source->count) {
+            float next[2], t = (float)fraction / TAS_TICK_HZ;
+            capture_stereo(source, index + 1, next);
+            for (unsigned ch = 0; ch < 2; ch++) sample[ch] += (next[ch] - sample[ch]) * t;
+        }
+        out[i * 2] += sample[0];
+        out[i * 2 + 1] += sample[1];
+    }
+}
+
+// Export has one guest execution token. Audio deadlines run with the guest parked,
+// so the sources stay valid until the mixer returns and the caller updates them.
+void tas_video_mix_audio(float *stereo, uint32_t frames, uint64_t tick) {
+    memset(stereo, 0, frames * 2 * sizeof(float));
+    for (unsigned i = 0; i < 8; i++) {
+        const Renderer *r = g_rens[i];
+        if (r && r->capture && r->capture_tick != TAS_NEVER) {
+            CaptureAudio source = {.samples = r->capture, .origin = r->capture_tick,
+                                   .count = r->sample_count, .rate = r->sample_rate, .channels = 2};
+            capture_mix_source(&source, stereo, frames, tick);
+        }
+        const AudioOut *a = g_outs[i];
+        if (a && a->active_buffer && a->state == 0 && a->datas[0]) {
+            uint64_t count = a->sizes[0] / (2u * a->channels);
+            CaptureAudio source = {.samples = G2H(a->datas[0]), .origin = a->clock.origin,
+                                   .first = a->clock.samples - count, .count = count,
+                                   .rate = a->rate, .channels = a->channels, .pcm16 = true};
+            capture_mix_source(&source, stereo, frames, tick);
+        }
+    }
+    float gain = output_gain();
+    for (uint32_t i = 0; i < frames * 2; i++) stereo[i] = clampf(stereo[i] * gain, -1, 1);
+}
+
 static void audio_track(Renderer *r, AudioOut *a) {
     pthread_mutex_lock(&g_track_lock);
     for (int i = 0; i < 8; i++) {
@@ -1568,6 +1672,7 @@ static void renderer_free(Renderer *r) {
     }
     free(r->voice); free(r->chres); free(r->chst); free(r->mix); free(r->fx);
     free(r->spl); free(r->sdest);
+    free(r->capture);
     r->service->state = NULL;
     pthread_mutex_destroy(&r->lock);
     free(r);
@@ -1576,6 +1681,7 @@ static void renderer_free(Renderer *r) {
 static void renderer_close(Service *s) {
     Renderer *r = s->state;
     if (!r) return;
+    if (r->capture) tas_video_audio_until(audio_now());
     pthread_mutex_lock(&g_track_lock);
     for (unsigned i = 0; i < 8; i++) if (g_rens[i] == r) g_rens[i] = NULL;
     pthread_mutex_unlock(&g_track_lock);
@@ -1587,6 +1693,7 @@ static void renderer_close(Service *s) {
 static void audout_close(Service *s) {
     AudioOut *a = s->state;
     if (!a) return;
+    if (tas_video_enabled()) tas_video_audio_until(audio_now());
     pthread_mutex_lock(&g_track_lock);
     for (int i = 0; i < 8; i++) if (g_outs[i] == a) g_outs[i] = NULL;
     pthread_mutex_unlock(&g_track_lock);
@@ -1622,6 +1729,7 @@ static void audout_schedule(AudioOut *a, bool continuing);
 
 static void audout_controlled_tick(void *context) {
     AudioOut *a = context;
+    if (tas_video_enabled()) tas_video_audio_until(audio_now());
     pthread_mutex_lock(&a->lock);
     uint64_t size = a->sizes[0], data = a->datas[0];
     uint64_t frame_bytes = 2u * a->channels;
@@ -1642,6 +1750,7 @@ static void audout_schedule(AudioOut *a, bool continuing) {
     if (!a->active_buffer) {
         if (!continuing) {
             a->clock.origin = audio_now();
+            capture_until(a->clock.origin);
             a->clock.samples = 0;
         }
         audio_add_samples(&a->clock, a->sizes[0] / (2u * a->channels));
@@ -1700,7 +1809,9 @@ static void audio_out(Service *s, IpcReq *req, IpcResp *resp) {
     case 0: OUT(uint32_t, 0) = a->state; resp_size(resp, 4); break;   // GetAudioOutState
     case 1:  // Start, resuming the remaining duration of a paused buffer.
         if (a->clock.id && a->state && a->active_buffer) {
-            uint64_t paused = audio_now() - a->paused_at;
+            uint64_t now = audio_now();
+            capture_until(now);
+            uint64_t paused = now - a->paused_at;
             if (paused >= TAS_NEVER - a->clock.origin) FATAL("TAS audio: pause duration overflow\n");
             a->clock.origin += paused;
         }
@@ -1710,6 +1821,7 @@ static void audio_out(Service *s, IpcReq *req, IpcResp *resp) {
     case 2:  // Stop
         if (a->clock.id && a->armed) {
             a->paused_at = audio_now();
+            capture_until(a->paused_at);
             audio_check(tas_kernel_cancel(a->clock.id));
             a->armed = false;
         }
@@ -1783,7 +1895,8 @@ SERVICE("audout:u", audout_u) {
         pthread_mutex_init(&a->lock, NULL);
         a->event = kernel_create_event_pair(&a->ev_w, &a->ev_r);
         if (getenv("MHGU_AUDOUT_WAV")) a->wav = fopen(getenv("MHGU_AUDOUT_WAV"), "wb");
-        if (!(getenv("MHGU_NO_AUDIO") && strcmp(getenv("MHGU_NO_AUDIO"), "0")) && SDL_InitSubSystem(SDL_INIT_AUDIO)) {
+        if (!tas_video_enabled() && !(getenv("MHGU_NO_AUDIO") && strcmp(getenv("MHGU_NO_AUDIO"), "0")) &&
+            SDL_InitSubSystem(SDL_INIT_AUDIO)) {
             SDL_AudioSpec spec = {SDL_AUDIO_S16, (int)a->channels, (int)a->rate};
             a->stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, NULL, NULL);
             if (a->stream) {
