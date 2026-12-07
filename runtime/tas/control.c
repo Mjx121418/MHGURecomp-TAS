@@ -1,6 +1,7 @@
 #include <inttypes.h>
 #include <pthread.h>
 
+#include "../audio.h"
 #include "../rt.h"
 #include "clock.h"
 #include "control.h"
@@ -24,6 +25,7 @@ static pthread_cond_t saved = PTHREAD_COND_INITIALIZER;
 void tas_control_enable(bool live, uint64_t limit) {
     live_mode = live;
     checkpoint_limit = limit;
+    audio_checkpoint_pause_output(true);
     enabled = true;
 }
 bool tas_control_enabled(void) { return enabled; }
@@ -98,6 +100,7 @@ const char *tas_control_save_state(const char *path) {
 
 static void pause_at(uint64_t checkpoint, uint64_t tick) {
     mode = PAUSED;
+    audio_checkpoint_pause_output(true);
     LOG("[tas] paused at checkpoint %" PRIu64 " tick %" PRIu64 "\n", checkpoint, tick);
 }
 
@@ -168,6 +171,7 @@ bool tas_control_advance(uint64_t checkpoint, uint64_t tick, InputPacket *input,
                 mode = RUNNING;
                 run_start_tick = tick;
                 run_start_ns = plat_now_ns();
+                audio_checkpoint_pause_output(false);
                 LOG("[tas] running from checkpoint %" PRIu64 "\n", checkpoint);
             }
             break;
@@ -189,5 +193,6 @@ bool tas_control_advance(uint64_t checkpoint, uint64_t tick, InputPacket *input,
 void tas_control_finish(void) {
     pthread_mutex_lock(&lock);
     mode = FINISHED;
+    audio_checkpoint_pause_output(true);
     pthread_mutex_unlock(&lock);
 }

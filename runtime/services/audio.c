@@ -8,9 +8,11 @@
 
 #include <SDL3/SDL.h>
 
+#include "../audio.h"
 #include "../hle.h"
 #include "../ipc.h"
 #include "../nvn/state.h"
+#include "../tas/boot.h"
 #include "../tas/kernel.h"
 #include "../tas/video.h"
 
@@ -1048,6 +1050,33 @@ static void controlled_playback(SDL_AudioStream *stream, const void *data, uint6
     SDL_PutAudioStreamData(stream, data, (int)bytes);
 }
 
+static bool output_muted(void) {
+    const char *mute = getenv("MHGU_NO_AUDIO");
+    return mute && strcmp(mute, "0");
+}
+
+static SDL_AudioStream *open_output(const SDL_AudioSpec *spec, const char *service) {
+    if (!SDL_WasInit(SDL_INIT_AUDIO) && !SDL_InitSubSystem(SDL_INIT_AUDIO)) {
+        LOG("[%s] SDL audio init failed: %s\n", service, SDL_GetError());
+        return NULL;
+    }
+    SDL_AudioStream *stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, spec, NULL, NULL);
+    if (!stream) {
+        LOG("[%s] SDL audio open failed: %s\n", service, SDL_GetError());
+        return NULL;
+    }
+    apply_gain(stream);
+    if (!SDL_ResumeAudioStreamDevice(stream)) {
+        LOG("[%s] SDL audio start failed: %s\n", service, SDL_GetError());
+        SDL_DestroyAudioStream(stream);
+        return NULL;
+    }
+    return stream;
+}
+
+static void checkpoint_playback(bool renderer, const void *owner, const SDL_AudioSpec *spec,
+                                const void *data, uint64_t bytes);
+
 static bool renderer_mix_frame(Renderer *r, float *out, uint32_t frame_bytes) {
     pthread_mutex_lock(&r->lock);
     bool playing = r->state == 0;
@@ -1080,7 +1109,12 @@ static void renderer_controlled_tick(void *context) {
     }
     float *samples = r->capture ? r->capture : out;
     bool playing = renderer_mix_frame(r, samples, frame_bytes);
-    controlled_playback(r->stream, samples, frame_bytes, (uint64_t)r->sample_rate * 2 * sizeof(float));
+    if (tas_boot_native_state()) {
+        SDL_AudioSpec spec = {SDL_AUDIO_F32, 2, (int)r->sample_rate};
+        checkpoint_playback(true, r, &spec, samples, frame_bytes);
+    } else {
+        controlled_playback(r->stream, samples, frame_bytes, (uint64_t)r->sample_rate * 2 * sizeof(float));
+    }
     renderer_write_wav(r, samples, frame_bytes, playing);
     renderer_schedule(r);
     audio_signal(r->event);
@@ -1428,13 +1462,9 @@ static void renderer_open_output(Renderer *r) {
         r->capture_tick = TAS_NEVER;
         return;
     }
-    if (getenv("MHGU_NO_AUDIO") && strcmp(getenv("MHGU_NO_AUDIO"), "0")) return;
-    if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) { LOG("[audren] SDL audio init failed: %s\n", SDL_GetError()); return; }
+    if (tas_boot_native_state() || output_muted()) return;
     SDL_AudioSpec spec = {SDL_AUDIO_F32, 2, (int)r->sample_rate};
-    r->stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, NULL, NULL);
-    if (!r->stream) { LOG("[audren] SDL audio open failed: %s\n", SDL_GetError()); return; }
-    if (getenv("MHGU_AUDIO_GAIN")) SDL_SetAudioStreamGain(r->stream, (float)atof(getenv("MHGU_AUDIO_GAIN")));
-    SDL_ResumeAudioStreamDevice(r->stream);
+    r->stream = open_output(&spec, "audren");
 }
 
 static void audio_renderer(Service *s, IpcReq *req, IpcResp *resp) {
@@ -1563,6 +1593,54 @@ static AudioOut *g_outs[8];
 static pthread_mutex_t g_track_lock = PTHREAD_MUTEX_INITIALIZER;
 
 typedef struct {
+    SDL_AudioStream *stream;
+    bool attempted;
+} CheckpointOutput;
+
+// These slots follow the service tracking arrays and live outside the saved arena.
+static CheckpointOutput g_renderer_output[8], g_audout_output[8];
+static bool g_checkpoint_output_paused;
+
+static void checkpoint_playback(bool renderer, const void *owner, const SDL_AudioSpec *spec,
+                                const void *data, uint64_t bytes) {
+    if (output_muted()) return;
+    pthread_mutex_lock(&g_track_lock);
+    if (!g_checkpoint_output_paused) {
+        for (unsigned i = 0; i < 8; i++) {
+            if (owner != (renderer ? (void *)g_rens[i] : (void *)g_outs[i])) continue;
+            CheckpointOutput *output = renderer ? &g_renderer_output[i] : &g_audout_output[i];
+            if (!output->attempted) {
+                const char *service = renderer ? "audren" : "audout";
+                output->attempted = true;
+                output->stream = open_output(spec, service);
+                if (output->stream) LOG("[%s] opened native savestate playback\n", service);
+            }
+            controlled_playback(output->stream, data, bytes, (uint64_t)spec->freq * SDL_AUDIO_FRAMESIZE(*spec));
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_track_lock);
+}
+
+void audio_checkpoint_pause_output(bool paused) {
+    if (!tas_boot_native_state()) return;
+    pthread_mutex_lock(&g_track_lock);
+    g_checkpoint_output_paused = paused;
+    if (paused) {
+        for (unsigned i = 0; i < 8; i++) {
+            if (g_renderer_output[i].stream) SDL_ClearAudioStream(g_renderer_output[i].stream);
+            if (g_audout_output[i].stream) SDL_ClearAudioStream(g_audout_output[i].stream);
+        }
+    }
+    pthread_mutex_unlock(&g_track_lock);
+}
+
+static void close_checkpoint_output(CheckpointOutput *output) {
+    if (output->stream) SDL_DestroyAudioStream(output->stream);
+    *output = (CheckpointOutput){0};
+}
+
+typedef struct {
     const void *samples;
     uint64_t origin, first, count;
     uint32_t rate, channels;
@@ -1685,7 +1763,12 @@ static void renderer_close(Service *s) {
     if (!r) return;
     if (r->capture) tas_video_audio_until(audio_now());
     pthread_mutex_lock(&g_track_lock);
-    for (unsigned i = 0; i < 8; i++) if (g_rens[i] == r) g_rens[i] = NULL;
+    for (unsigned i = 0; i < 8; i++) {
+        if (g_rens[i] != r) continue;
+        close_checkpoint_output(&g_renderer_output[i]);
+        g_rens[i] = NULL;
+        break;
+    }
     pthread_mutex_unlock(&g_track_lock);
     renderer_free(r);
 }
@@ -1697,7 +1780,12 @@ static void audout_close(Service *s) {
     if (!a) return;
     if (tas_video_enabled()) tas_video_audio_until(audio_now());
     pthread_mutex_lock(&g_track_lock);
-    for (int i = 0; i < 8; i++) if (g_outs[i] == a) g_outs[i] = NULL;
+    for (unsigned i = 0; i < 8; i++) {
+        if (g_outs[i] != a) continue;
+        close_checkpoint_output(&g_audout_output[i]);
+        g_outs[i] = NULL;
+        break;
+    }
     pthread_mutex_unlock(&g_track_lock);
     audout_free(a);
     LOG("[audout] closed\n");
@@ -1708,11 +1796,17 @@ RT_ON_RESET(audio_reset) {
     for (int i = 0; i < 8; i++) {
         Renderer *r = g_rens[i];
         if (r) {
+            close_checkpoint_output(&g_renderer_output[i]);
             renderer_free(r);
             g_rens[i] = NULL;
             n++;
         }
-        if (g_outs[i]) { audout_free(g_outs[i]); g_outs[i] = NULL; n++; }
+        if (g_outs[i]) {
+            close_checkpoint_output(&g_audout_output[i]);
+            audout_free(g_outs[i]);
+            g_outs[i] = NULL;
+            n++;
+        }
     }
     LOG("[audio] reboot: %d outputs closed\n", n);
 }
@@ -1737,7 +1831,12 @@ static void audout_controlled_tick(void *context) {
     uint64_t frame_bytes = 2u * a->channels;
     if (data) {
         const void *pcm = G2H(data);
-        controlled_playback(a->stream, pcm, size, a->rate * frame_bytes);
+        if (tas_boot_native_state()) {
+            SDL_AudioSpec spec = {SDL_AUDIO_S16, (int)a->channels, (int)a->rate};
+            checkpoint_playback(false, a, &spec, pcm, size);
+        } else {
+            controlled_playback(a->stream, pcm, size, a->rate * frame_bytes);
+        }
         if (a->wav) { fwrite(pcm, 1, size, a->wav); a->wav_bytes += (uint32_t)size; }
     }
     audout_release(a, size / frame_bytes);
@@ -1983,14 +2082,9 @@ SERVICE("audout:u", audout_u) {
         pthread_mutex_init(&a->lock, NULL);
         a->event = kernel_create_event_pair(&a->ev_w, &a->ev_r);
         if (getenv("MHGU_AUDOUT_WAV")) a->wav = fopen(getenv("MHGU_AUDOUT_WAV"), "wb");
-        if (!tas_video_enabled() && !(getenv("MHGU_NO_AUDIO") && strcmp(getenv("MHGU_NO_AUDIO"), "0")) &&
-            SDL_InitSubSystem(SDL_INIT_AUDIO)) {
+        if (!tas_video_enabled() && !tas_boot_native_state() && !output_muted()) {
             SDL_AudioSpec spec = {SDL_AUDIO_S16, (int)a->channels, (int)a->rate};
-            a->stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, NULL, NULL);
-            if (a->stream) {
-                if (getenv("MHGU_AUDIO_GAIN")) SDL_SetAudioStreamGain(a->stream, (float)atof(getenv("MHGU_AUDIO_GAIN")));
-                SDL_ResumeAudioStreamDevice(a->stream);
-            }
+            a->stream = open_output(&spec, "audout");
         }
         a->service = service_new("IAudioOut", audio_out, a);
         a->service->on_close = audout_close;

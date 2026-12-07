@@ -107,10 +107,10 @@ bool tas_boot_configure(void) {
         if (frame_trace) FATAL("TAS frame traces require the Vulkan renderer\n");
 #endif
         const char *silent = getenv("MHGU_NO_AUDIO");
-        if (!silent || strcmp(silent, "1")) FATAL("Native savestates and frame traces require MHGU_NO_AUDIO=1\n");
+        if (frame_trace && (!silent || strcmp(silent, "1"))) FATAL("TAS frame traces require MHGU_NO_AUDIO=1\n");
         if (!probe.frontend_state && (interactive || tas_video_enabled() ||
             getenv("MHGU_TAS_VM_VSOCK") || getenv("MHGU_TAS_FRONTEND_PORT")))
-            FATAL("Native savestates and frame traces require a silent automatic native replay\n");
+            FATAL("Native savestates and frame traces require an automatic native replay\n");
         if (save_at) {
             probe.save_at = checkpoint_count(save_at, "MHGU_TAS_SAVE_CHECKPOINT");
             if (probe.save_at >= probe.checkpoints) FATAL("Save before the last replay checkpoint\n");

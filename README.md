@@ -345,7 +345,7 @@ for one frame interval, including intervals advanced with **N**.
 
 #### Native persistent savestates
 
-The experimental native path runs a single-player replay with silent audio. It supports both
+The experimental native path runs a single-player replay. It supports both
 the Vulkan renderer and the null renderer. Build with TAS continuations in separate directories
 from your regular game build. The null-renderer build isolates CPU and scheduler testing.
 
@@ -358,10 +358,11 @@ make -j2 TAS_CONTINUATIONS=1 NULL_GPU=1 GEN=generated-native-state \
 Use `MHGU_TAS_SAVE_STATE=/path/to/arena.state` and `MHGU_TAS_SAVE_CHECKPOINT=1255` during an
 automatic replay to write a state at that checkpoint. To resume in a fresh process, set
 `MHGU_TAS_LOAD_STATE=/path/to/arena.state` and supply the same build, game dump, input script,
-TAS epoch and starting save. Both launches use `MHGU_NO_AUDIO=1`. Checkpoints before choosing a
-hunter can qualify. The runtime rejects checkpoints during shutdown, movie playback, save
-transactions, external multiplayer, software keyboard use, and video export. Each parked thread
-and live service also needs a restore path.
+TAS epoch and starting save. The audio mixer resumes from its saved state and starts a fresh
+playback stream at the next audio deadline. Set `MHGU_NO_AUDIO=1` for silent playback.
+Checkpoints before choosing a hunter can qualify. The runtime rejects checkpoints during
+shutdown, movie playback, save transactions, external multiplayer, software keyboard use,
+and video export. Each parked thread and live service also needs a restore path.
 
 The following runs one uninterrupted replay that writes a state and a second process that
 loads it. It compares every replay record after the saved checkpoint and the final save
@@ -432,12 +433,13 @@ replays from the same starting save and TAS settings as the source movie.
 
 **Native Savestates** uses the Vulkan build compiled with `TAS_CONTINUATIONS=1` in
 `build-native-graphics-state`. Choose **New Recording**, **Replay Movie**, or **Load State**.
-The mode uses silent audio. Pause at a checkpoint and choose **Save State** to create a
+Pause at a checkpoint and choose **Save State** to create a
 `.mhgu-state` folder containing the native checkpoint and a copy of the session's working
 game save. Choose the folder with **Load State** in the toolbar or the launcher. The
 frontend starts a fresh game process and opens it paused at the saved checkpoint.
-Continue with live controls. **Export Movie** includes the input prefix from before the
-checkpoint. Replay the exported movie with the original starting save.
+Resume to hear audio from the next mixer block. Counted Step is silent. **Export Movie**
+includes the input prefix from before the checkpoint. Replay the exported movie with the
+original starting save.
 
 Use the same continuation-enabled build, game dump, renderer, and render settings to
 load a state. The native checkpoint restrictions above also apply in TAS Studio.

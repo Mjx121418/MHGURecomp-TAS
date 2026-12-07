@@ -69,7 +69,7 @@ host and acknowledges only after writing or restoring the slot. A new save requi
 an unused directory name. After a successful load, the frontend requests status again
 and fetches preview frames starting at frame number 0.
 
-Set `MHGU_TAS_NATIVE_STATE=1` and `MHGU_NO_AUDIO=1` to launch a
+Set `MHGU_TAS_NATIVE_STATE=1` to launch a
 continuation-enabled native runtime with savestates. The runtime reports
 `supportsSavestates: true` and handles command 9 on its paused controller.
 The checkpoint file contains the applied input history, staged input, inspector
@@ -77,7 +77,8 @@ counters and last preview. The frontend keeps a copy of the working game save
 with the checkpoint. To load the state, launch a fresh process with
 `MHGU_TAS_LOAD_STATE` pointing to the file and a private copy of its game save
 in `MHGU_SAVE_DIR`. The runtime connects and pauses at the restored checkpoint
-with live controls.
+with live controls. After restore, Resume opens a fresh SDL stream at the next
+audio deadline. Counted Step is silent. Set `MHGU_NO_AUDIO=1` to mute playback.
 
 ## Replies
 

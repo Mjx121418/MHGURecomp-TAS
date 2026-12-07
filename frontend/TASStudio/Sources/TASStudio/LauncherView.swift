@@ -186,7 +186,6 @@ struct LauncherView: View {
                 environment["MHGU_GAME_DIR"] = (states ? options.stateGameData : options.gameData)?.path
                 if states {
                     environment["MHGU_TAS_NATIVE_STATE"] = "1"
-                    environment["MHGU_NO_AUDIO"] = "1"
                     if options.nativeStateAction == .restore {
                         let slot = try NativeStateSlot(opening: require(options.nativeState, "a native state folder"))
                         model.launch(executable, environment: environment, nativeState: slot)
