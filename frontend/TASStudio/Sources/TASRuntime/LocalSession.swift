@@ -18,8 +18,10 @@ package final class LocalSession {
     private var observer: ((Event) -> Void)?
     private var finishCallbacks: [() -> Void] = []
     private var lastFrame: UInt64 = 0
+    private var pollStateNext = true
     private var workingSaveDirectory: URL?
     private var startReplay = false
+    private var nativeSavestates = false
     private var pendingVideo: PendingVideo?
     private var videoCancelled = false
 
@@ -27,6 +29,7 @@ package final class LocalSession {
 
     package func start(executable: URL, environment: [String: String] = ProcessInfo.processInfo.environment,
                        isolateSave: Bool = false, startReplay: Bool = false, video: VideoOutput? = nil,
+                       nativeState: NativeStateSlot? = nil,
                        observer: @escaping (Event) -> Void) {
         queue.async { [self] in
             guard process == nil else { return }
@@ -36,22 +39,31 @@ package final class LocalSession {
                 child.executableURL = executable
                 child.currentDirectoryURL = executable.deletingLastPathComponent()
                 var environment = environment
-                if isolateSave {
+                nativeSavestates = environment["MHGU_TAS_NATIVE_STATE"] == "1"
+                if isolateSave || nativeState != nil {
                     let files = FileManager.default
                     let work = files.temporaryDirectory.appendingPathComponent("MHGUTAS-\(UUID())", isDirectory: true)
                     try files.createDirectory(at: work, withIntermediateDirectories: false,
                                               attributes: [.posixPermissions: 0o700])
                     workingSaveDirectory = work
                     let save = work.appendingPathComponent("save", isDirectory: true)
-                    let slot = save.appendingPathComponent("save_0", isDirectory: true)
-                    try files.createDirectory(at: slot, withIntermediateDirectories: true)
-                    if let source = environment["MHGU_SAVE_DIR"] {
-                        let sourceSlot = URL(fileURLWithPath: source, isDirectory: true).appendingPathComponent("save_0")
-                        let system = sourceSlot.appendingPathComponent("system").resolvingSymlinksInPath()
-                        try files.copyItem(at: system, to: slot.appendingPathComponent("system"))
-                        let backup = sourceSlot.appendingPathComponent("system_backup").resolvingSymlinksInPath()
-                        if files.fileExists(atPath: backup.path) {
-                            try files.copyItem(at: backup, to: slot.appendingPathComponent("system_backup"))
+                    if let nativeState {
+                        try files.copyItem(at: nativeState.save, to: save)
+                        environment["MHGU_TAS_LOAD_STATE"] = nativeState.checkpoint.path
+                        environment.removeValue(forKey: "MHGU_TAS_INPUT_SCRIPT")
+                        environment.removeValue(forKey: "MHGU_TAS_BOOT_CHECKPOINTS")
+                        environment.removeValue(forKey: "MHGU_TAS_REPLAY_TRACE")
+                    } else {
+                        let slot = save.appendingPathComponent("save_0", isDirectory: true)
+                        try files.createDirectory(at: slot, withIntermediateDirectories: true)
+                        if let source = environment["MHGU_SAVE_DIR"] {
+                            let sourceSlot = URL(fileURLWithPath: source, isDirectory: true).appendingPathComponent("save_0")
+                            let system = sourceSlot.appendingPathComponent("system").resolvingSymlinksInPath()
+                            try files.copyItem(at: system, to: slot.appendingPathComponent("system"))
+                            let backup = sourceSlot.appendingPathComponent("system_backup").resolvingSymlinksInPath()
+                            if files.fileExists(atPath: backup.path) {
+                                try files.copyItem(at: backup, to: slot.appendingPathComponent("system_backup"))
+                            }
                         }
                     }
                     environment["MHGU_SAVE_DIR"] = save.path
@@ -77,9 +89,10 @@ package final class LocalSession {
                 connection = try listener.accept(token: token, timeout: min(max(timeout, 1), 300),
                                                  whileRunning: { child.isRunning })
                 lastFrame = 0
+                pollStateNext = true
                 self.startReplay = startReplay
                 let timer = DispatchSource.makeTimerSource(queue: queue)
-                timer.schedule(deadline: .now(), repeating: .milliseconds(25), leeway: .milliseconds(2))
+                timer.schedule(deadline: .now(), repeating: .nanoseconds(1_000_000_000 / 60), leeway: .milliseconds(1))
                 timer.setEventHandler { [weak self] in self?.poll() }
                 self.timer = timer
                 timer.resume()
@@ -148,13 +161,25 @@ package final class LocalSession {
                     try connection.loadState(from: url)
                     lastFrame = 0
                     state = try connection.state()
+                } else if nativeSavestates {
+                    guard let workingSaveDirectory else {
+                        throw ProtocolError.invalidMessage("Native states require an isolated working save.")
+                    }
+                    let save = workingSaveDirectory.appendingPathComponent("save", isDirectory: true)
+                    try NativeStateSlot.write(to: url, from: save, connection: connection)
                 } else {
                     try connection.saveState(to: url)
                 }
                 let restored = state
                 DispatchQueue.main.async { completion(.success(restored)) }
             } catch {
-                handle(error)
+                if nativeSavestates, let protocolError = error as? ProtocolError, case .invalidMessage = protocolError {
+                    emit(.error(error.localizedDescription))
+                } else if nativeSavestates && !(error is ProtocolError) {
+                    emit(.error(error.localizedDescription))
+                } else {
+                    handle(error)
+                }
                 DispatchQueue.main.async { completion(.failure(error)) }
             }
         }
@@ -187,12 +212,19 @@ package final class LocalSession {
     private func poll() {
         guard let connection else { return }
         do {
-            let state = try connection.state()
-            if startReplay && state.mode == .paused {
-                startReplay = false
-                if state.canAdvance { try connection.resume() }
+            // The inspector can use every other poll. Fetch the preview on each tick.
+            if pollStateNext {
+                let state = try connection.state()
+                if nativeSavestates && state.supportsSavestates != true {
+                    throw ProtocolError.invalidMessage("Rebuild the game with TAS_CONTINUATIONS=1 to use Native Savestates.")
+                }
+                if startReplay && state.mode == .paused {
+                    startReplay = false
+                    if state.canAdvance { try connection.resume() }
+                }
+                emit(.state(state))
             }
-            emit(.state(state))
+            pollStateNext.toggle()
             if let frame = try connection.frame(after: lastFrame) {
                 lastFrame = frame.number
                 emit(.frame(frame))

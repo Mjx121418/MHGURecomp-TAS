@@ -34,12 +34,25 @@ typedef struct {
 typedef const GameLibTables *(*GameLibEntry)(void);
 #define GAMELIB_ENTRY "mhgugame_tables"
 
+typedef struct {
+    const uint32_t *addrs, *count;
+    const GuestFn *owners;
+} GameLibResumeModule;
+
+typedef struct {
+    GameLibResumeModule main, sdk;
+} GameLibResumeTables;
+
+typedef const GameLibResumeTables *(*GameLibResumeEntry)(void);
+#define GAMELIB_RESUME_ENTRY "mhgugame_resume_tables"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
 // Loads the game code library (next to the executable, or MHGU_GAME_LIB). false: why says what's wrong.
 bool gamelib_load(char *why, size_t why_size);
 const GameLibTables *gamelib_tables(void);
+const GameLibResumeTables *gamelib_resume_tables(void);
 #ifdef __cplusplus
 }
 #endif

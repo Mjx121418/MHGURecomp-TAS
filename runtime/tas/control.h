@@ -24,6 +24,7 @@ void tas_control_set_input(InputPacket input);
 bool tas_control_request(TasControlCommand command, uint64_t frames);
 TasControlStatus tas_control_status(void);
 const char *tas_control_record_from_here(void);
+const char *tas_control_save_state(const char *path);
 // Controller only, with the guest parked at an event or checkpoint.
 void tas_control_pace(uint64_t tick);
 // Wait at a parked frame boundary. On advance, write the next live packet if requested.

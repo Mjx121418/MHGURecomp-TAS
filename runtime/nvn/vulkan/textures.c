@@ -1,7 +1,9 @@
 // Vulkan textures: NVN formats, images, change-detected uploads from guest memory, views and samplers. Ported from
 // LAS Recomp's runtime/nvn/vulkan/textures.c (without its output scaling and texture patches); guest addresses go
 // through G2H. The VM uses a smaller image for the depth-only shadow atlas.
+#include <errno.h>
 #include <float.h>
+#include <inttypes.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdlib.h>
@@ -10,6 +12,7 @@
 #include "../../tas/remote.h"
 #include "vk.h"
 #include "../astc.h"
+#include "../state.h"
 
 // ================================================================== formats
 typedef struct { VkFormat vf; uint8_t expand_rgb, alpha_one; } VkFmt;
@@ -286,6 +289,36 @@ static void create_image(NvnTexture *t, TexBackend *b) {
 static uint32_t level_w(const TexBackend *b, uint32_t lv) { uint32_t v = b->width >> lv; return v ? v : 1; }
 static uint32_t level_h(const TexBackend *b, uint32_t lv) { uint32_t v = b->height >> lv; return v ? v : 1; }
 
+static TexBackend *live_images;
+static const char *audit_checkpoints;
+
+void renderer_audit_configure(const char *checkpoints) {
+    for (const char *p = checkpoints; p && *p;) {
+        char *end;
+        errno = 0;
+        if (*p < '1' || *p > '9' || !strtoull(p, &end, 10) || errno ||
+            (*end && (*end != ',' || !end[1])))
+            FATAL("MHGU_TAS_GPU_AUDIT requires a comma-separated list of positive checkpoints\n");
+        p = *end ? end + 1 : end;
+    }
+    audit_checkpoints = checkpoints && *checkpoints ? checkpoints : NULL;
+}
+
+static void track_image(NvnTexture *t, TexBackend *b) {
+    if (!audit_checkpoints && !nvn_tas_enabled()) return;
+    b->owner = t;
+    b->next = live_images;
+    b->link = &live_images;
+    if (live_images) live_images->link = &b->next;
+    live_images = b;
+}
+
+static void untrack_image(TexBackend *b) {
+    if (!b->link) return;
+    *b->link = b->next;
+    if (b->next) b->next->link = b->link;
+}
+
 static void destroy_image(TexBackend *b) {
     views_forget(b);
     if (b->image || b->mem) defer((Dead){.img = b->image, .mem = b->mem});
@@ -306,6 +339,7 @@ static TexBackend *tex_backend(NvnTexture *t, bool render_target) {
     create_image(t, b);
     if (b->compact_shadow) LOG("[vk] VM shadow atlas: %ux%u -> %ux%u\n", t->width, t->height, b->width, b->height);
     t->backend = b;
+    track_image(t, b);
     return b;
 }
 
@@ -313,6 +347,7 @@ void backend_texture_destroyed(NvnTexture *t) {
     vk_lock();
     TexBackend *b = t->backend;
     if (b) {
+        untrack_image(b);
         destroy_image(b);
         free(b->pending_rgba);
         free(b);
@@ -389,6 +424,183 @@ static uint64_t fnv_sample(const uint8_t *p, uint64_t n) {
 
 static pthread_mutex_t pending_lock = PTHREAD_MUTEX_INITIALIZER;
 
+// A tightly packed buffer copy exposes depth and stencil as separate planes.
+static uint32_t transfer_block(const TexBackend *b, VkImageAspectFlags aspect, uint32_t *bw, uint32_t *bh) {
+    *bw = *bh = 1;
+    if (aspect == VK_IMAGE_ASPECT_STENCIL_BIT) return 1;
+    if (aspect == VK_IMAGE_ASPECT_DEPTH_BIT) return b->format == VK_FORMAT_D16_UNORM ? 2 : 4;
+    if (b->format == VK_FORMAT_R8G8B8A8_UNORM || b->format == VK_FORMAT_R8G8B8A8_SRGB) return 4;
+    const NvnTexture *t = b->owner;
+    const FormatInfo *fi = t->layout.fmt;
+    if (!fi || b->format != fmt_of(t->format).vf) return 0;
+    *bw = fi->bw;
+    *bh = fi->bh;
+    return fi->bpb;
+}
+
+static uint64_t transfer_regions(const TexBackend *b, VkBufferImageCopy *regions, uint64_t *lengths, uint32_t *count) {
+    uint64_t size = 0;
+    *count = 0;
+    for (VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT; aspect <= VK_IMAGE_ASPECT_STENCIL_BIT; aspect <<= 1) {
+        if (!(aspect & b->aspect)) continue;
+        uint32_t bw, bh;
+        uint32_t block = transfer_block(b, aspect, &bw, &bh);
+        if (!block) return 0;
+        uint32_t align = aspect == VK_IMAGE_ASPECT_COLOR_BIT ? block : 4;
+        for (uint32_t level = 0; level < b->levels; level++) {
+            uint32_t w = level_w(b, level), h = level_h(b, level), d = b->depth >> level;
+            if (!d) d = 1;
+            uint64_t length = (uint64_t)((w + bw - 1) / bw) * ((h + bh - 1) / bh) * d * b->layers * block;
+            size = (size + align - 1) / align * align;
+            regions[*count] = (VkBufferImageCopy){.bufferOffset = size, .imageSubresource = {aspect, level, 0, b->layers},
+                                                 .imageExtent = {w, h, d}};
+            lengths[(*count)++] = length;
+            size += length;
+        }
+    }
+    return size;
+}
+
+static VkSpan read_image(const TexBackend *b, uint64_t size, uint32_t count, const VkBufferImageCopy *regions) {
+    VkSpan span = vk_readback(size);
+    vk_end_pass();
+    VkCommandBuffer cb = vk_cmd();
+    vk_full_barrier(cb);
+    vkCmdCopyImageToBuffer(cb, b->image, VK_IMAGE_LAYOUT_GENERAL, span.buf, count, regions);
+    if (!vk_finish_readback(span, size)) return (VkSpan){0};
+    return span;
+}
+
+typedef struct {
+    uint32_t texture, format, aspects, width, height, depth, levels, layers, samples, flags;
+} ImageState;
+enum { STATE_GPU_OWNED = 1, STATE_DYNAMIC = 2, STATE_PRESENTED = 4 };
+
+static ImageState image_state(const TexBackend *b) {
+    return (ImageState){H2G(b->owner), b->format, b->aspect, b->width, b->height, b->depth, b->levels, b->layers, b->samples,
+                        (b->gpu_owned ? STATE_GPU_OWNED : 0) | (b->dynamic ? STATE_DYNAMIC : 0) |
+                        (b->presented ? STATE_PRESENTED : 0)};
+}
+
+static bool checkpoint_image_pixels(FILE *file, TexBackend *b, bool restore) {
+    VkBufferImageCopy regions[64]; // at most 32 levels with two aspects each
+    uint64_t lengths[64];
+    uint32_t count;
+    uint64_t size = transfer_regions(b, regions, lengths, &count);
+    if (!size || b->samples != 1) {
+        LOG("[tas] unsupported Vulkan savestate texture %" PRIu64 " (format %d, samples %u)\n",
+            b->owner->debug_id, b->format, b->samples);
+        return false;
+    }
+    VkSpan span = restore ? vk_transient(size, 16) : read_image(b, size, count, regions);
+    if (!span.ptr) return false;
+    for (uint32_t i = 0; i < count; i++) {
+        uint8_t *data = (uint8_t *)span.ptr + regions[i].bufferOffset;
+        if (restore ? fread(data, lengths[i], 1, file) != 1 : fwrite(data, lengths[i], 1, file) != 1) return false;
+        regions[i].bufferOffset += span.off;
+    }
+    if (restore) {
+        if (!vk_flush_transient(span, size)) return false;
+        VkCommandBuffer cb = vk_upload_cmd();
+        vk_full_barrier(cb);
+        vkCmdCopyBufferToImage(cb, span.buf, b->image, VK_IMAGE_LAYOUT_GENERAL, count, regions);
+    }
+    return true;
+}
+
+bool vk_checkpoint_images(FILE *file, bool restore) {
+    if (!restore) {
+        for (TexBackend *b = live_images; b; b = b->next) {
+            pthread_mutex_lock(&pending_lock);
+            bool pending = b->pending_rgba != NULL;
+            pthread_mutex_unlock(&pending_lock);
+            if (pending || b->compact_shadow) {
+                LOG("[tas] unsupported pending upload or compact shadow atlas at checkpoint\n");
+                return false;
+            }
+            if (!b->gpu_owned && !b->dynamic) continue;  // guest-backed; upload from restored RAM on first use
+            ImageState record = image_state(b);
+            if (fwrite(&record, sizeof record, 1, file) != 1 ||
+                (b->gpu_owned && !checkpoint_image_pixels(file, b, false))) return false;
+        }
+        const ImageState end = {0};
+        return fwrite(&end, sizeof end, 1, file) == 1;
+    }
+    ImageState record;
+    while (fread(&record, sizeof record, 1, file) == 1) {
+        if (!record.texture) return vk_checkpoint_drain();
+        NvnTexture *t = G2H(record.texture);
+        if (!nvn_allocation_is(t, sizeof *t, NVN_TEXTURE) || t->backend ||
+            (record.flags & ~(STATE_GPU_OWNED | STATE_DYNAMIC | STATE_PRESENTED))) return false;
+        TexBackend *b = tex_backend(t, false);
+        b->gpu_owned = !!(record.flags & STATE_GPU_OWNED);
+        b->dynamic = !!(record.flags & STATE_DYNAMIC);
+        b->presented = !!(record.flags & STATE_PRESENTED);
+        ImageState actual = image_state(b);
+        if (memcmp(&record, &actual, sizeof record) ||
+            (b->gpu_owned && !checkpoint_image_pixels(file, b, true))) return false;
+    }
+    return false;
+}
+
+void renderer_audit_checkpoint(uint64_t checkpoint) {
+    const char *p = audit_checkpoints;
+    while (p && strtoull(p, NULL, 10) != checkpoint) {
+        p = strchr(p, ',');
+        if (p) p++;
+    }
+    if (!p) return;
+    vk_lock();
+    uint64_t start = plat_now_ns(), bytes = 0, copy_ns = 0, multisample_bytes = 0;
+    unsigned images = 0, owned = 0, copied = 0;
+    for (TexBackend *b = live_images; b; b = b->next) {
+        images++;
+        pthread_mutex_lock(&pending_lock);
+        bool gpu_owned = b->gpu_owned, pending = b->pending_rgba != NULL;
+        pthread_mutex_unlock(&pending_lock);
+        // Conservatively retain every GPU-owned image, including targets that the next frame may clear.
+        if (!gpu_owned) continue;
+        owned++;
+        VkBufferImageCopy regions[64]; // at most 32 levels with two aspects each
+        uint64_t lengths[64];
+        uint32_t count;
+        uint64_t size = transfer_regions(b, regions, lengths, &count);
+        const char *status = "copied";
+        uint64_t hash = 0;
+        if (pending) status = "queued-pixels";
+        else if (b->samples != 1) {
+            multisample_bytes += size * b->samples;
+            status = "multisample";
+        } else if (!size) status = "unknown-format";
+        else {
+            uint64_t copy_start = plat_now_ns();
+            VkSpan out = read_image(b, size, count, regions);
+            copy_ns += plat_now_ns() - copy_start;
+            if (!out.ptr) status = "readback-failed";
+            else {
+                copied++;
+                bytes += size;
+                for (uint32_t i = 0; i < count; i++) {
+                    uint8_t *data = (uint8_t *)out.ptr + regions[i].bufferOffset;
+                    // A D24 depth-plane transfer has an unused high byte per little-endian word.
+                    if (b->format == VK_FORMAT_D24_UNORM_S8_UINT &&
+                        regions[i].imageSubresource.aspectMask == VK_IMAGE_ASPECT_DEPTH_BIT)
+                        for (uint64_t j = 3; j < lengths[i]; j += 4) data[j] = 0;
+                    hash = hash * 0x9e3779b97f4a7c15ull ^ hash_full(data, lengths[i]);
+                }
+            }
+        }
+        LOG("[gpu-audit] checkpoint=%" PRIu64 " id=%" PRIu64 " nvn=%#x vk=%d aspects=%#x dim=%ux%ux%u levels=%u layers=%u "
+            "samples=%u presented=%u status=%s bytes=%" PRIu64 " hash=%016" PRIx64 "\n",
+            checkpoint, b->owner->debug_id, b->owner->format, b->format, b->aspect, b->width, b->height, b->depth,
+            b->levels, b->layers, b->samples, b->presented, status, size, hash);
+    }
+    LOG("[gpu-audit] checkpoint=%" PRIu64 " images=%u gpu_owned=%u copied=%u bytes=%" PRIu64 " multisample_bytes=%" PRIu64
+        " copy_ms=%.2f total_ms=%.2f\n", checkpoint, images, owned, copied, bytes, multisample_bytes,
+        copy_ns / 1e6, (plat_now_ns() - start) / 1e6);
+    vk_unlock();
+}
+
 static void upload_pending(TexBackend *b) {
     pthread_mutex_lock(&pending_lock);
     void *px = b->pending_rgba;
@@ -409,34 +621,37 @@ static uint64_t full_hash_budget, full_hash_budget_frame;
 
 static void upload_texture(NvnTexture *t, TexBackend *b) {
     if (!t->addr || t->target == 10) return;
+    bool checkpointable = nvn_tas_enabled();
     uint64_t frame = vk_frame_counter();
-    if (b->uploaded && b->checked_frame == frame + 1) return;
-    if (b->uploaded && !b->dynamic && ((frame + ((uintptr_t)b >> 6)) & 7)) return;  // static ones: every 8th frame
+    // A fresh process must be able to reconstruct a guest-backed image from RAM.
+    // In a savestate replay, inspect it before its first use in each submission.
+    uint64_t check = checkpointable ? vk_pending_seq() : frame + 1;
+    if (b->uploaded && b->checked_at == check) return;
+    if (!checkpointable && b->uploaded && !b->dynamic && ((frame + ((uintptr_t)b >> 6)) & 7)) return;
     const FormatInfo *fi = t->layout.fmt;
     if (!fi || !fi->bpb) return;
     VkFmt mf = fmt_of(t->format);
     uint64_t total = tegra_total_size(&t->layout);
-    b->checked_frame = frame + 1;
+    b->checked_at = check;
     if (t->flags & 0x10) b->dynamic = true;
-    if (full_hash_budget_frame != frame + 1) { full_hash_budget_frame = frame + 1; full_hash_budget = 4 << 20; }
     const uint8_t *mem = (const uint8_t *)G2H((uint32_t)t->addr);
-    bool full = b->dynamic || !b->uploaded;
-    bool periodic = frame - b->full_frame >= 120 && full_hash_budget >= total;  // (safety net: a full hash now and then)
-    if (!full && periodic) { full = true; full_hash_budget -= total; }
-    // page write tracking: texture memory the CPU hasn't written since the last check is not hashed at all
-    uint32_t now = 0;
-    int ch = vk_pages_changed(t->addr, total, b->wgen, &now);
-    if (ch >= 0) {
-        b->wgen = now;
-        if (!ch && b->uploaded && !periodic) return;
-    }
-    if (!full) {
-        uint64_t sh = fnv_sample(mem, total);
-        if (sh == b->sample_hash) return;
+    if (!checkpointable) {
+        if (full_hash_budget_frame != frame + 1) { full_hash_budget_frame = frame + 1; full_hash_budget = 4 << 20; }
+        bool full = b->dynamic || !b->uploaded;
+        bool periodic = frame - b->full_frame >= 120 && full_hash_budget >= total;
+        if (!full && periodic) { full = true; full_hash_budget -= total; }
+        // Skip hashing pages that write tracking says are unchanged.
+        uint32_t now = 0;
+        int ch = vk_pages_changed(t->addr, total, b->wgen, &now);
+        if (ch >= 0) {
+            b->wgen = now;
+            if (!ch && b->uploaded && !periodic) return;
+        }
+        if (!full && fnv_sample(mem, total) == b->sample_hash) return;
+        b->full_frame = frame;
+        b->sample_hash = fnv_sample(mem, total);
     }
     uint64_t h = hash_full(mem, total);
-    b->full_frame = frame;
-    b->sample_hash = fnv_sample(mem, total);
     if (b->uploaded && h == b->data_hash) return;
     if (b->uploaded && h != b->data_hash) b->dynamic = true;
     b->data_hash = h;

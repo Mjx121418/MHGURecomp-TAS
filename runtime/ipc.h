@@ -75,7 +75,21 @@ Service *service_new(const char *name, ServiceHandler h, void *state);
 Service *service_lookup(const char *name);
 void ipc_return_object(IpcResp *resp, Service *s);
 
-typedef struct { const char *name; ServiceHandler handler; } ServiceDef;
+typedef struct {
+    char name[64];
+    int32_t refs;
+    uint32_t stub;
+} TasIpcServiceState;
+bool ipc_capture_stateless(const Service *service, TasIpcServiceState *out);
+Service *ipc_restore_stateless(const TasIpcServiceState *state);
+size_t ipc_test_rebuild_stateless(KSession *const *sessions, size_t count);
+bool audio_checkpoint_service(const Service *service, uint32_t *address);
+Service *audio_restore_service(const TasIpcServiceState *descriptor, uint32_t address);
+bool audio_checkpoint_ordinals(FILE *file, bool restore);
+bool ipc_write_checkpoint(FILE *file, KObject *const objects[KERNEL_HANDLE_SLOTS]);
+bool ipc_read_checkpoint(FILE *file, KObject *const objects[KERNEL_HANDLE_SLOTS]);
+
+typedef struct { const char *name; ServiceHandler handler; bool named_port; } ServiceDef;
 #if defined(__linux__)
 #define SERVICE_SECTION "services"
 #elif defined(__APPLE__)
@@ -83,8 +97,12 @@ typedef struct { const char *name; ServiceHandler handler; } ServiceDef;
 #else
 #define SERVICE_SECTION ".svc$m"  // between the .svc$a / .svc$z markers in runtime/ipc.c
 #endif
-#define SERVICE(sname, fn)                                                                  \
-    static void fn(Service *s, IpcReq *req, IpcResp *resp);                                 \
+#define SERVICE_ENTRY(sname, fn, named)                                                     \
     __attribute__((used, section(SERVICE_SECTION))) static const ServiceDef                 \
-        HLE_CAT(svc_def_, __LINE__) = {sname, fn};                                          \
+        HLE_CAT(svc_def_, __LINE__) = {sname, fn, named}
+#define SERVICE_DEFINITION(sname, fn, named)                                                \
+    static void fn(Service *s, IpcReq *req, IpcResp *resp);                                  \
+    SERVICE_ENTRY(sname, fn, named);                                                        \
     static void fn(Service *s, IpcReq *req, IpcResp *resp)
+#define SERVICE(sname, fn) SERVICE_DEFINITION(sname, fn, true)
+#define SERVICE_OBJECT(sname, fn) SERVICE_DEFINITION(sname, fn, false)

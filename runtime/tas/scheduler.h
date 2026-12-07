@@ -39,6 +39,18 @@ typedef struct {
     TasSchedEvent events[TAS_SCHED_EVENTS];
 } TasScheduler;
 
+// Logical state at a completed frame boundary. A fresh controller installs its
+// observer and reattaches device callbacks and guest threads by ID.
+typedef struct {
+    uint64_t now, ready_order, frames, boundary_uid;
+    uint32_t nthreads;
+    TasSchedThread threads[TAS_SCHED_THREADS];
+    TasSchedEvent events[TAS_SCHED_EVENTS];
+} TasSchedulerCheckpoint;
+
+TasSchedResult tas_sched_capture(const TasScheduler *s, TasSchedulerCheckpoint *checkpoint);
+TasSchedResult tas_sched_restore(TasScheduler *s, const TasSchedulerCheckpoint *checkpoint, TasSchedObserver observer);
+
 // Zero-origin, paused, empty. UIDs are nonzero and cannot be reused, including after exit.
 TasSchedResult tas_sched_init(TasScheduler *s, uint64_t boundary_uid);
 TasSchedResult tas_sched_add_thread(TasScheduler *s, uint64_t uid);

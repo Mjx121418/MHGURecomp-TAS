@@ -15,6 +15,19 @@ static InputPacket *packets;
 static uint32_t current;
 static const InputPacket *selected = &neutral;
 static uint64_t polls, button_polls, stick_polls;
+static uint64_t script_fingerprint;
+
+uint64_t tas_input_fingerprint(void) { return script_fingerprint; }
+
+bool tas_input_checkpoint_host(FILE *file, bool restore) {
+    uint64_t counts[3] = {polls, button_polls, stick_polls};
+    if (!restore) return fwrite(counts, sizeof counts, 1, file) == 1;
+    if (fread(counts, sizeof counts, 1, file) != 1) return false;
+    polls = counts[0];
+    button_polls = counts[1];
+    stick_polls = counts[2];
+    return true;
+}
 
 static struct {
     char *path;
@@ -46,6 +59,24 @@ static bool write_packet(FILE *file, const InputPacket *input) {
     put_le32(row + 4, (uint32_t)(input->buttons >> 32));
     for (unsigned i = 0; i < 4; i++) put_le32(row + 8 + 4 * i, (uint32_t)input->sticks[i]);
     return fwrite(row, 1, sizeof row, file) == sizeof row;
+}
+
+static bool read_packet(const uint8_t row[MOVIE_PACKET_SIZE], InputPacket *input) {
+    uint64_t buttons = le32(row) | (uint64_t)le32(row + 4) << 32;
+    if (buttons > 0xffff) return false;
+    input->buttons = buttons;
+    for (unsigned i = 0; i < 4; i++) {
+        uint32_t bits = le32(row + 8 + 4 * i);
+        int64_t axis = bits <= INT32_MAX ? (int64_t)bits : (int64_t)bits - INT64_C(0x100000000);
+        if (axis < -32767 || axis > 32767) return false;
+        input->sticks[i] = (int32_t)axis;
+    }
+    return true;
+}
+
+static void apply_packet(const InputPacket *input) {
+    const int32_t *s = input->sticks;
+    input_set(input->buttons, s[0], s[1], s[2], s[3]);
 }
 
 void tas_input_enable_export(void) {
@@ -108,6 +139,41 @@ const char *tas_input_copy_movie(uint8_t **data, uint32_t *size) {
     return error;
 }
 
+// A state carries the applied prefix. After restore the same spool accepts new live input.
+bool tas_input_checkpoint_history(FILE *state, uint64_t checkpoint, bool restore) {
+    if (!checkpoint || checkpoint - 1 >= max_export_intervals) return false;
+    uint32_t count = (uint32_t)(checkpoint - 1);
+    if (!restore && packets) {
+        for (uint32_t i = 0; i < count; i++) if (!write_packet(state, &packets[i])) return false;
+        return true;
+    }
+
+    pthread_mutex_lock(&export.lock);
+    bool ok = export.file && (restore || (!export.failed && !export.too_large && export.count == count));
+    if (ok && !restore) ok = !fseek(export.file, 0, SEEK_SET);
+    FILE *source = restore ? state : export.file;
+    FILE *target = restore ? export.file : state;
+    uint8_t bytes[MOVIE_PACKET_SIZE * 128];
+    InputPacket applied = neutral;
+    for (uint32_t left = count; ok && left;) {
+        uint32_t batch = left < 128 ? left : 128;
+        ok = fread(bytes, MOVIE_PACKET_SIZE, batch, source) == batch &&
+             fwrite(bytes, MOVIE_PACKET_SIZE, batch, target) == batch;
+        left -= batch;
+        if (ok && restore && !left) ok = read_packet(bytes + (batch - 1) * MOVIE_PACKET_SIZE, &applied);
+    }
+    if (!restore && export.file && fseek(export.file, 0, SEEK_END)) {
+        export.failed = true;
+        ok = false;
+    }
+    if (ok && restore) {
+        export.count = count;
+        apply_packet(&applied);
+    }
+    pthread_mutex_unlock(&export.lock);
+    return ok;
+}
+
 uint32_t tas_input_load(const char *path) {
     FILE *file = fopen(path, "rb");
     if (!file) FATAL("TAS input: could not open %s\n", path);
@@ -123,27 +189,17 @@ uint32_t tas_input_load(const char *path) {
         FATAL("TAS input: file size does not match interval count in %s\n", path);
     packets = calloc(count, sizeof *packets);
     if (!packets) FATAL("TAS input: could not allocate %" PRIu32 " packets\n", count);
+    script_fingerprint = UINT64_C(14695981039346656037);
     for (uint32_t i = 0; i < count; i++) {
         if (fread(row, 1, sizeof row, file) != sizeof row)
             FATAL("TAS input: could not read interval %" PRIu32 "\n", i);
-        uint64_t buttons = le32(row) | (uint64_t)le32(row + 4) << 32;
-        if (buttons > 0xffff) FATAL("TAS input: invalid buttons at interval %" PRIu32 "\n", i);
-        packets[i].buttons = buttons;
-        for (unsigned j = 0; j < 4; j++) {
-            uint32_t bits = le32(row + 8 + 4 * j);
-            int64_t axis = bits <= INT32_MAX ? (int64_t)bits : (int64_t)bits - INT64_C(0x100000000);
-            if (axis < -32767 || axis > 32767) FATAL("TAS input: invalid stick at interval %" PRIu32 "\n", i);
-            packets[i].sticks[j] = (int32_t)axis;
-        }
+        for (unsigned j = 0; j < sizeof row; j++)
+            script_fingerprint = (script_fingerprint ^ row[j]) * UINT64_C(1099511628211);
+        if (!read_packet(row, &packets[i])) FATAL("TAS input: invalid packet at interval %" PRIu32 "\n", i);
     }
     if (fgetc(file) != EOF || ferror(file) || fclose(file)) FATAL("TAS input: could not finish reading %s\n", path);
     LOG("[tas] input script intervals %" PRIu32 "\n", count);
     return count;
-}
-
-static void apply_packet(const InputPacket *input) {
-    const int32_t *s = input->sticks;
-    input_set(input->buttons, s[0], s[1], s[2], s[3]);
 }
 
 void tas_input_select(uint32_t interval) {

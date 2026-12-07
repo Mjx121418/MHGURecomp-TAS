@@ -147,3 +147,14 @@ HLE_FUNC("_ZN2nn3hid23GetActualVibrationValueEPNS0_14VibrationValueERKNS0_21Vibr
     static const float v[4] = {0, 160.0f, 0, 320.0f};  // amplitude low, frequency low, amplitude high, frequency high
     memcpy(ARGP(0), v, 16);
 }
+
+bool input_checkpoint_host(FILE *file, bool restore) {
+    if (!restore) {
+        uint32_t rumble = input_rumble();
+        return fwrite(&sampling, sizeof sampling, 1, file) == 1 && fwrite(&rumble, sizeof rumble, 1, file) == 1;
+    }
+    uint32_t rumble;
+    if (fread(&sampling, sizeof sampling, 1, file) != 1 || fread(&rumble, sizeof rumble, 1, file) != 1) return false;
+    input_set_rumble((uint16_t)rumble, (uint16_t)(rumble >> 16));
+    return true;
+}

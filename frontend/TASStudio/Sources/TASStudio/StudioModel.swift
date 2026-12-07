@@ -38,6 +38,9 @@ final class StudioModel: ObservableObject {
     private var lastSent = ControllerInput()
     private var pad = ControllerInput()
     private var openedInitial = false
+    private var nativeLaunch: (executable: URL, environment: [String: String])?
+    private var restartingNative = false
+    private var awaitingNativeState: NativeStateSlot?
 
     var canUseSavestates: Bool { session?.canUseSavestates == true && !transferringState }
 
@@ -50,7 +53,8 @@ final class StudioModel: ObservableObject {
     }
 
     func launch(_ executable: URL, environment: [String: String] = ProcessInfo.processInfo.environment,
-                isolateSave: Bool = false, startReplay: Bool = false, video: VideoOutput? = nil) {
+                isolateSave: Bool = false, startReplay: Bool = false, video: VideoOutput? = nil,
+                nativeState: NativeStateSlot? = nil) {
         guard !active else { return }
         guard FileManager.default.isExecutableFile(atPath: executable.path) else {
             message = "Choose an executable MHGURecomp build."
@@ -63,21 +67,30 @@ final class StudioModel: ObservableObject {
         previewNumber = 0
         active = true
         exportingVideo = video != nil
+        nativeLaunch = environment["MHGU_TAS_NATIVE_STATE"] == "1" ? (executable, environment) : nil
+        awaitingNativeState = nativeState
+        transferringState = nativeState != nil
         hasError = false
-        message = exportingVideo ? "Exporting video…" : "Starting the game…"
+        message = nativeState != nil ? "Loading state…" : exportingVideo ? "Exporting video…" : "Starting the game…"
         keys.removeAll()
         latchedButtons = 0
         stickValues = [0, 0, 0, 0]
         pad = ControllerInput()
         input = ControllerInput()
         lastSent = input
-        driver.start(executable: executable, environment: environment, isolateSave: isolateSave,
-                     startReplay: startReplay, video: video) { [weak self] event in self?.receive(event) }
+        driver.start(executable: executable, environment: environment, isolateSave: isolateSave || nativeLaunch != nil,
+                     startReplay: startReplay, video: video, nativeState: nativeState) { [weak self] event in self?.receive(event) }
     }
 
     private func receive(_ event: LocalSession.Event) {
         switch event {
         case let .state(state):
+            if let restored = awaitingNativeState, state.mode == .paused {
+                awaitingNativeState = nil
+                transferringState = false
+                adoptInput(from: state)
+                message = "Loaded \(restored.directory.lastPathComponent)."
+            }
             if session == nil && state.canUseSavestates { adoptInput(from: state) }
             if let current = session?.inspection, let next = state.inspection, current.index != next.index {
                 previousInspection = current.index < next.index ? current : nil
@@ -107,8 +120,12 @@ final class StudioModel: ObservableObject {
             session = nil
             previousInspection = nil
             resetKeys()
+            if restartingNative { return }
+            let wasLoading = awaitingNativeState != nil
+            awaitingNativeState = nil
             if let status, status != 0 {
-                message = "Game exited with status \(status). See the game’s terminal output."
+                message = wasLoading ? "Could not load this native state. Check the build, game data and renderer. See terminal output." :
+                    "Game exited with status \(status). See the game’s terminal output."
                 hasError = true
             } else if !hasError {
                 if !wasExporting { message = "Session ended." }
@@ -138,7 +155,10 @@ final class StudioModel: ObservableObject {
         driver.send { try $0.step(count) }
     }
 
-    func stop(completion: (() -> Void)? = nil) { driver.stop(completion: completion) }
+    func stop(completion: (() -> Void)? = nil) {
+        restartingNative = false
+        driver.stop(completion: completion)
+    }
 
     func recordFromHere() {
         guard !transferringState, session?.canRecordFromHere == true else { return }
@@ -172,7 +192,25 @@ final class StudioModel: ObservableObject {
         panel.prompt = "Load State"
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
-        if panel.runModal() == .OK, let url = panel.url { transferState(at: url, loading: true) }
+        if panel.runModal() == .OK, let url = panel.url {
+            if let launch = nativeLaunch {
+                do {
+                    let slot = try NativeStateSlot(opening: url)
+                    restartingNative = true
+                    transferringState = true
+                    hasError = false
+                    message = "Loading state…"
+                    driver.stop { [weak self] in
+                        guard let self, self.restartingNative else { return }
+                        self.restartingNative = false
+                        self.launch(launch.executable, environment: launch.environment, nativeState: slot)
+                    }
+                } catch {
+                    hasError = true
+                    message = error.localizedDescription
+                }
+            } else { transferState(at: url, loading: true) }
+        }
     }
 
     private func transferState(at url: URL, loading: Bool) {

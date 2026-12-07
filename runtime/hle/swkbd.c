@@ -50,9 +50,10 @@ HLE_FUNC("_ZN2nn5swkbd14InlineKeyboard31SetReleasedUserWordInfoCallbackEPFvvE", 
 // 0x7d4 bytes), its length in characters at +0x7d4, then the cursor position (+0x7d8; ChangedString also has the
 // dictionary range there: given the cursor too).
 #define ARG_TEXT_MAX 0x7d0
+static uint32_t cb_arg_address;
 static uint32_t cb_arg(const char *text, int chars) {
-    static uint32_t arg;
-    if (!arg) arg = hle_alloc(0x800);
+    if (!cb_arg_address) cb_arg_address = hle_alloc(0x800);
+    uint32_t arg = cb_arg_address;
     memset(G2H(arg), 0, 0x800);
     snprintf((char *)G2H(arg), ARG_TEXT_MAX, "%s", text);
     ST32(arg + 0x7d4, (uint32_t)chars);
@@ -174,3 +175,28 @@ HLE_FUNC("_ZNK2nn5swkbd14InlineKeyboard13GetWindowSizeEPiS2_", ik_window_size) {
     if (ARG(2)) ST32(ARG(2), 0);
 }
 HLE_FUNC("_ZN2nn5swkbd12UserWordInfo25GetRequiredWorkBufferSizeEi", swkbd_words_size) { RET(0x100 + ARG(0) * 0x80); }
+
+bool swkbd_can_checkpoint(void) {
+    return ik_state != 3 && !textinput_active();
+}
+
+bool swkbd_checkpoint_host(FILE *file, bool restore) {
+    uint32_t fields[] = {cb_init_done, cb_cancel, cb_enter, cb_changed, cb_moved, cb_released, init_pending,
+                         cb_arg_address, (uint32_t)ik_state, (uint32_t)words_pending};
+    if (!restore)
+        return fwrite(fields, sizeof fields, 1, file) == 1 && fwrite(ik_initial, sizeof ik_initial, 1, file) == 1;
+    if (fread(fields, sizeof fields, 1, file) != 1 || fields[8] > 1 || fields[9] > 1 ||
+        fread(ik_initial, sizeof ik_initial, 1, file) != 1 || !memchr(ik_initial, 0, sizeof ik_initial)) return false;
+    cb_init_done = fields[0];
+    cb_cancel = fields[1];
+    cb_enter = fields[2];
+    cb_changed = fields[3];
+    cb_moved = fields[4];
+    cb_released = fields[5];
+    init_pending = fields[6];
+    cb_arg_address = fields[7];
+    ik_state = (int)fields[8];
+    words_pending = (int)fields[9];
+    ik_auto = 0;
+    return true;
+}

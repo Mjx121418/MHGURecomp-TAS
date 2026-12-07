@@ -25,6 +25,16 @@
 #define MAX_HANDLES 1024
 static void *g_handles[MAX_HANDLES];
 static pthread_mutex_t g_handle_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t movie_vtables[2];
+
+bool movie_can_checkpoint(void) {
+    pthread_mutex_lock(&g_handle_lock);
+    bool idle = true;
+    for (unsigned i = 0; i < MAX_HANDLES; i++) if (g_handles[i]) { idle = false; break; }
+    pthread_mutex_unlock(&g_handle_lock);
+    return idle;
+}
+
 
 static uint32_t handle_new(void *p) {
     pthread_mutex_lock(&g_handle_lock);
@@ -37,16 +47,19 @@ static void *handle_get_ptr(uint32_t h) { return h && h <= MAX_HANDLES ? g_handl
 static void handle_free(uint32_t h) { if (h && h <= MAX_HANDLES) g_handles[h - 1] = NULL; }
 
 // Strings handed to the game (MediaData::FindString): interned in guest memory, never freed.
+static struct { char *s; uint32_t g; } movie_strings[64];
+static uint32_t movie_string_count;
 static uint32_t guest_string(const char *s) {
-    static struct { char *s; uint32_t g; } tab[64];
-    static int n;
     static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     pthread_mutex_lock(&lock);
-    for (int i = 0; i < n; i++)
-        if (!strcmp(tab[i].s, s)) { pthread_mutex_unlock(&lock); return tab[i].g; }
+    for (unsigned i = 0; i < movie_string_count; i++)
+        if (!strcmp(movie_strings[i].s, s)) { pthread_mutex_unlock(&lock); return movie_strings[i].g; }
     uint32_t g = hle_alloc((uint32_t)strlen(s) + 1);
     strcpy((char *)G2H(g), s);
-    if (n < 64) tab[n].s = strdup(s), tab[n++].g = g;
+    if (movie_string_count < 64) {
+        movie_strings[movie_string_count].s = strdup(s);
+        movie_strings[movie_string_count++].g = g;
+    }
     pthread_mutex_unlock(&lock);
     return g;
 }
@@ -182,7 +195,7 @@ THUNKS(1)
     thunk_##k##_13, thunk_##k##_14, thunk_##k##_15, thunk_##k##_16, thunk_##k##_17, thunk_##k##_18}
 static const HostFn g_thunks[2][19] = {THUNK_LIST(0), THUNK_LIST(1)};
 
-static uint32_t make_vtable(HostFn *fns, int n, int kind) {
+static uint32_t make_vtable(const HostFn *fns, int n, int kind) {
     uint32_t t = hle_alloc(32 * 4);
     char name[96];
     bool trace = getenv("MHGU_MOVIE_TRACE") != NULL;
@@ -392,16 +405,14 @@ EX_LOCKED(ex_get_sample_time)
 EX_LOCKED(ex_buffered_range)
 
 // Extractor(ContainerType, CacheSize)
-HLE_FUNC("_ZN5movie9ExtractorC1ENS_13ContainerTypeENS_9CacheSizeE", movie_extractor_ctor) {
-    static uint32_t vt;
-    if (!vt) {
-        HostFn f[16] = {ex_dtor_l, ex_dtor_l, ex_set_data_source_path_l, movie_log_slot, ex_get_track_count_l,
+static const HostFn extractor_slots[16] = {ex_dtor_l, ex_dtor_l, ex_set_data_source_path_l, movie_log_slot, ex_get_track_count_l,
                         ex_get_track_config_l, ex_select_track_l, ex_unselect_track_l, ex_seek_l,
                         ex_get_sample_track_l, ex_read_l, ex_advance_l, ex_get_sample_time_l, movie_log_slot,
                         ex_buffered_range_l, ex_set_data_source_reader_l};
-        vt = make_vtable(f, 16, 0);
-    }
-    ST32(ARG(0), vt);
+
+HLE_FUNC("_ZN5movie9ExtractorC1ENS_13ContainerTypeENS_9CacheSizeE", movie_extractor_ctor) {
+    if (!movie_vtables[0]) movie_vtables[0] = make_vtable(extractor_slots, 16, 0);
+    ST32(ARG(0), movie_vtables[0]);
     ST32(ARG(0) + 4, handle_new(calloc(1, sizeof(Extractor))));
     LOG("[movie] Extractor(container %u, cache %u)\n", ARG(1), ARG(2));
 }
@@ -781,18 +792,56 @@ static void dec_dtor(Cpu *c) {  // slots 0 / 1
 }
 
 // Decoder(DecoderType, DecoderOutputFormat, DecoderMode)
-HLE_FUNC("_ZN5movie7DecoderC1ENS_11DecoderTypeENS_19DecoderOutputFormatENS_11DecoderModeE", movie_decoder_ctor) {
-    static uint32_t vt;
-    if (!vt) {
-        HostFn f[19] = {dec_dtor, dec_dtor, dec_configure, dec_register_events, dec_get_output_format, dec_start,
+static const HostFn decoder_slots[19] = {dec_dtor, dec_dtor, dec_configure, dec_register_events, dec_get_output_format, dec_start,
                         dec_stop, dec_flush, dec_flush, dec_acquire_input, dec_get_input_buffer, dec_send_input,
                         dec_acquire_output, dec_get_output_buffer, dec_get_output_buffer_size, dec_release_output,
                         dec_last_error, dec_get_output_buffer_md, dec_get_output_buffer_format};
-        vt = make_vtable(f, 19, 1);
-    }
+
+HLE_FUNC("_ZN5movie7DecoderC1ENS_11DecoderTypeENS_19DecoderOutputFormatENS_11DecoderModeE", movie_decoder_ctor) {
+    if (!movie_vtables[1]) movie_vtables[1] = make_vtable(decoder_slots, 19, 1);
     Decoder *d = calloc(1, sizeof *d);
     pthread_mutex_init(&d->lock, NULL);
-    ST32(ARG(0), vt);
+    ST32(ARG(0), movie_vtables[1]);
     ST32(ARG(0) + 4, handle_new(d));
     LOG("[movie] Decoder(type %u, output format %u, mode %u)\n", ARG(1), ARG(2), ARG(3));
+}
+
+// Restore slot addresses without instantiating an extractor or decoder.
+HostFn movie_lookup_checkpoint_stub(const char *name) {
+    for (unsigned kind = 0; kind < 2; kind++) {
+        const HostFn *slots = kind ? decoder_slots : extractor_slots;
+        unsigned count = kind ? 19 : 16;
+        for (unsigned i = 0; i < count; i++) {
+            char expected[48];
+            snprintf(expected, sizeof expected, "<movie %s slot %u>", kind ? "Decoder" : "Extractor", i);
+            if (!strcmp(expected, name)) return slots[i];
+        }
+    }
+    return NULL;
+}
+
+bool movie_checkpoint_host(FILE *file, bool restore) {
+    if (!restore) {
+        if (fwrite(movie_vtables, sizeof movie_vtables, 1, file) != 1 ||
+            fwrite(&g_nbuf_pool, sizeof g_nbuf_pool, 1, file) != 1 ||
+            fwrite(g_buf_pool, sizeof *g_buf_pool, g_nbuf_pool, file) != (size_t)g_nbuf_pool ||
+            fwrite(&movie_string_count, sizeof movie_string_count, 1, file) != 1) return false;
+        for (unsigned i = 0; i < movie_string_count; i++)
+            if (fwrite(&movie_strings[i].g, sizeof movie_strings[i].g, 1, file) != 1) return false;
+        return true;
+    }
+    if (fread(movie_vtables, sizeof movie_vtables, 1, file) != 1 ||
+        fread(&g_nbuf_pool, sizeof g_nbuf_pool, 1, file) != 1 || g_nbuf_pool < 0 || g_nbuf_pool > 64 ||
+        fread(g_buf_pool, sizeof *g_buf_pool, g_nbuf_pool, file) != (size_t)g_nbuf_pool ||
+        fread(&movie_string_count, sizeof movie_string_count, 1, file) != 1 || movie_string_count > 64) return false;
+    for (unsigned i = 0; i < movie_string_count; i++) {
+        uint32_t address;
+        if (fread(&address, sizeof address, 1, file) != 1 || address < HLE_HEAP ||
+            address >= HLE_HEAP + HLE_HEAP_SIZE) return false;
+        const char *name = G2H(address);
+        if (!memchr(name, 0, HLE_HEAP + HLE_HEAP_SIZE - address)) return false;
+        movie_strings[i].g = address;
+        if (!(movie_strings[i].s = strdup(name))) return false;
+    }
+    return true;
 }

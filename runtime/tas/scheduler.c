@@ -10,6 +10,72 @@ TasSchedResult tas_sched_init(TasScheduler *s, uint64_t boundary_uid) {
     return TAS_SCHED_OK;
 }
 
+TasSchedResult tas_sched_capture(const TasScheduler *s, TasSchedulerCheckpoint *checkpoint) {
+    if (!s || !checkpoint) return TAS_SCHED_INVALID;
+    if (!tas_sched_is_paused(s) || !s->frames) return TAS_SCHED_ORDER;
+    const TasSchedThread *boundary = tas_sched_thread(s, s->boundary_uid);
+    if (!boundary || boundary->state != TAS_THREAD_READY) return TAS_SCHED_ORDER;
+    memset(checkpoint, 0, sizeof *checkpoint);
+    checkpoint->now = s->now;
+    checkpoint->ready_order = s->ready_order;
+    checkpoint->frames = s->frames;
+    checkpoint->boundary_uid = s->boundary_uid;
+    checkpoint->nthreads = s->nthreads;
+    memcpy(checkpoint->threads, s->threads, s->nthreads * sizeof *s->threads);
+    for (unsigned i = 0; i < TAS_SCHED_EVENTS; i++)
+        if (s->events[i].id) checkpoint->events[i] = s->events[i];
+    return TAS_SCHED_OK;
+}
+
+static bool valid_checkpoint(const TasSchedulerCheckpoint *checkpoint) {
+    if (!checkpoint->frames || !checkpoint->boundary_uid || checkpoint->now == TAS_NEVER ||
+        !checkpoint->nthreads || checkpoint->nthreads > TAS_SCHED_THREADS) return false;
+    bool boundary_ready = false;
+    for (unsigned i = 0; i < checkpoint->nthreads; i++) {
+        const TasSchedThread *t = &checkpoint->threads[i];
+        if (!t->uid || !t->ready_order || t->ready_order > checkpoint->ready_order ||
+            (unsigned)t->reason > TAS_WAKE_SLEEP) return false;
+        switch (t->state) {
+        case TAS_THREAD_WAITING:
+            if ((!t->wait_key && t->deadline == TAS_NEVER) || t->reason != TAS_WAKE_NONE) return false;
+            break;
+        case TAS_THREAD_READY:
+        case TAS_THREAD_DONE:
+            if (t->wait_key || t->deadline != TAS_NEVER) return false;
+            break;
+        default:
+            return false;
+        }
+        if (t->uid == checkpoint->boundary_uid) boundary_ready = t->state == TAS_THREAD_READY;
+        for (unsigned j = 0; j < i; j++)
+            if (checkpoint->threads[j].uid == t->uid || checkpoint->threads[j].ready_order == t->ready_order)
+                return false;
+    }
+    if (!boundary_ready) return false;
+    for (unsigned i = 0; i < TAS_SCHED_EVENTS; i++) {
+        const TasSchedEvent *e = &checkpoint->events[i];
+        if (!e->id) continue;
+        if (e->deadline == TAS_NEVER || e->period == TAS_NEVER) return false;
+        for (unsigned j = 0; j < i; j++)
+            if (checkpoint->events[j].id == e->id) return false;
+    }
+    return true;
+}
+
+TasSchedResult tas_sched_restore(TasScheduler *s, const TasSchedulerCheckpoint *checkpoint, TasSchedObserver observer) {
+    if (!s || !checkpoint || !valid_checkpoint(checkpoint)) return TAS_SCHED_INVALID;
+    tas_sched_init(s, checkpoint->boundary_uid);
+    s->now = checkpoint->now;
+    s->ready_order = checkpoint->ready_order;
+    s->frames = checkpoint->frames;
+    s->nthreads = checkpoint->nthreads;
+    s->observer = observer;
+    memcpy(s->threads, checkpoint->threads, s->nthreads * sizeof *s->threads);
+    for (unsigned i = 0; i < TAS_SCHED_EVENTS; i++)
+        if (checkpoint->events[i].id) s->events[i] = checkpoint->events[i];
+    return TAS_SCHED_OK;
+}
+
 const TasSchedThread *tas_sched_thread(const TasScheduler *s, uint64_t uid) {
     for (unsigned i = 0; i < s->nthreads; i++)
         if (s->threads[i].uid == uid) return &s->threads[i];

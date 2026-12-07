@@ -306,6 +306,105 @@ final class ProtocolTests: XCTestCase {
         XCTAssertEqual(exitStatus, 0)
     }
 
+    @MainActor
+    func testNativeStateSession() async throws {
+        var environment = ProcessInfo.processInfo.environment
+        guard let executable = environment["MHGU_STUDIO_TEST_NATIVE_STATE_GAME"],
+              let moviePath = environment["MHGU_STUDIO_TEST_NATIVE_STATE_MOVIE"],
+              let startingSave = environment["MHGU_STUDIO_TEST_SAVE"] else {
+            throw XCTSkip("Set the native state game, movie and starting save to exercise the state launcher.")
+        }
+        let files = FileManager.default
+        let scratch = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try files.createDirectory(at: scratch, withIntermediateDirectories: false)
+        defer { try? files.removeItem(at: scratch) }
+        let movie = try Data(contentsOf: URL(fileURLWithPath: moviePath))
+        let checkpoint: UInt64 = 156
+        let prefixBytes = 16 + Int(checkpoint - 1) * 24
+        XCTAssertGreaterThanOrEqual(movie.count, prefixBytes)
+        environment["MHGU_SAVE_DIR"] = startingSave
+        environment["MHGU_NO_AUDIO"] = "1"
+        environment["MHGU_TAS_NATIVE_STATE"] = "1"
+        environment["MHGU_TAS_INPUT_SCRIPT"] = moviePath
+        environment["MHGU_TAS_BOOT_CHECKPOINTS"] = String(checkpoint)
+
+        let driver = LocalSession()
+        defer { driver.stop() }
+        var state: SessionState?
+        var frame: PreviewFrame?
+        var error: String?
+        var exit: Int32?
+        func start(_ slot: NativeStateSlot? = nil) {
+            state = nil
+            frame = nil
+            exit = nil
+            driver.start(executable: URL(fileURLWithPath: executable), environment: environment,
+                         isolateSave: true, nativeState: slot) { event in
+                switch event {
+                case let .state(next): state = next
+                case let .frame(next): frame = next
+                case let .error(message): error = message
+                case let .exit(status): exit = status
+                case .video: XCTFail("The state session exported video")
+                }
+            }
+        }
+        func waitFor(_ description: String, _ ready: () -> Bool) async throws {
+            let deadline = DispatchTime.now() + .seconds(120)
+            while !ready() {
+                if let error { throw ProtocolError.invalidMessage(error) }
+                if DispatchTime.now() >= deadline { throw ProtocolError.invalidMessage("Timed out waiting for \(description).") }
+                try await Task.sleep(nanoseconds: 25_000_000)
+            }
+        }
+        func save(_ name: String) async throws -> NativeStateSlot {
+            let url = scratch.appendingPathComponent(name)
+            var result: Result<SessionState?, Error>?
+            driver.transferState(at: url, loading: false) { result = $0 }
+            try await waitFor("the native state folder") { result != nil }
+            _ = try XCTUnwrap(result).get()
+            return try NativeStateSlot(opening: url)
+        }
+
+        start()
+        try await waitFor("checkpoint 1") { state?.canUseSavestates == true && state?.checkpoint == 1 }
+        driver.send { try $0.step(UInt32(checkpoint - 1)) }
+        try await waitFor("the title checkpoint and preview") {
+            state?.canUseSavestates == true && state?.checkpoint == checkpoint && frame != nil
+        }
+        let applied = state?.inspection?.appliedInput?.sticks
+        let slot = try await save("title.mhgu-state")
+        let savedFrame = frame
+        driver.stop()
+        try await waitFor("the first process to exit") { exit != nil }
+        XCTAssertEqual(exit, 0)
+
+        start(slot)
+        try await waitFor("the restored checkpoint and preview") {
+            state?.canUseSavestates == true && state?.checkpoint == checkpoint && frame != nil
+        }
+        XCTAssertEqual(state?.live, true)
+        XCTAssertEqual(state?.inspection?.appliedInput?.sticks, applied)
+        XCTAssertEqual(frame?.pixels, savedFrame?.pixels)
+        _ = try await save("restored-title.mhgu-state")
+        driver.send { try $0.step(4) }
+        try await waitFor("four frames of live recording") {
+            state?.canUseSavestates == true && state?.checkpoint == checkpoint + 4
+        }
+        var continued: Data?
+        driver.send { client in
+            let exported = try client.exportMovie()
+            DispatchQueue.main.async { continued = exported }
+        }
+        try await waitFor("an export with the saved movie prefix") { continued != nil }
+        let exported = try XCTUnwrap(continued)
+        XCTAssertEqual(exported.count, prefixBytes + 4 * 24)
+        XCTAssertEqual(exported.dropFirst(16).prefix(prefixBytes - 16), movie.dropFirst(16).prefix(prefixBytes - 16))
+        driver.stop()
+        try await waitFor("the restored process to exit") { exit != nil }
+        XCTAssertEqual(exit, 0)
+    }
+
     func testNativeRuntime() throws {
         let environment = ProcessInfo.processInfo.environment
         guard let executable = environment["MHGU_STUDIO_TEST_GAME"],

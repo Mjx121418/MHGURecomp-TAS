@@ -1,6 +1,6 @@
 """Generate C for a whole AArch32 NSO module.
 
-Usage: gen.py <name> <nso> <base> <outdir> [--hle hle_symbols.txt] [--stats]
+Usage: gen.py <name> <nso> <base> <outdir> [--hle hle_symbols.txt] [--stats] [--tas-continuations]
 
 Functions come from the module's .ARM.exidx unwind table (every compiled function has an entry), its symbols,
 pointers to code found in relocated data (vtables, callbacks) and direct call targets. Each function is walked
@@ -39,7 +39,7 @@ DOCKED_RENDER_PATCHES = {
 
 
 class Module:
-    def __init__(self, name, path, base):
+    def __init__(self, name, path, base, tas_continuations=False):
         self.name = name
         self.nso = Nso(path)
         self.base = base
@@ -53,6 +53,8 @@ class Module:
         self.unsupported = Counter()
         self.undetected = []  # add pc, rX, rY jumps that weren't understood as tables (written to undetected_tables.txt)
         self.data = set()  # text addresses known to hold data (literal pools, jump tables)
+        self.tas_continuations = tas_continuations
+        self.resume_owners = {}
 
     def in_text(self, a):
         return self.lo <= a < self.hi and a % 4 == 0
@@ -348,12 +350,27 @@ class Module:
         return code, labels, ext, tables
 
     # ------------------------------------------------------------ emission
+    @staticmethod
+    def can_suspend(ins):
+        return ins.kind in ('bl', 'blr') or (ins.kind == 'op' and ins.code.startswith('rt_svc('))
+
     def emit_function(self, entry, end, code, labels, tables, hle, refs):
         out = [f'void {fname(entry)}(Cpu *restrict c) {{']
         if entry in hle:
             out.append(f'    {sanitize(hle[entry])}(c);')
             out.append('}')
             return out
+        if self.tas_continuations:
+            sites = sorted(a + 4 for a in code if a + 4 in code and self.can_suspend(self.lift(a)))
+            if sites:
+                labels = labels | set(sites)
+                self.resume_owners.update((pc, entry) for pc in sites)
+                out.append('    uint32_t resume_pc = tas_continuation_take_pc();')
+                out.append('    switch (resume_pc) {')
+                out.append('    case 0: break;')
+                out.extend(f'    case {hx(pc)}: goto L_{pc:x};' for pc in sites)
+                out.append('    default: rt_udf(c, resume_pc);')
+                out.append('    }')
         out.append(f'    FN_ENTER({hx(entry)});')
 
         def jump(t):
@@ -430,6 +447,8 @@ class Module:
                 body = f'{ins.code} __attribute__((musttail)) return rt_dispatch(c);'
         else:
             raise Unsupported(k)
+        if self.tas_continuations and self.can_suspend(ins):
+            body = f'tas_continuation_push({hx(a + 4)}); {body} tas_continuation_pop();'
         if cond:
             return f'if ({cond}) {{ {body} }}'
         return body
@@ -459,10 +478,11 @@ def main():
     ap.add_argument('--big-fn', type=int, default=100000)
     ap.add_argument('--limit', type=int, default=0)
     ap.add_argument('--stats', action='store_true')
+    ap.add_argument('--tas-continuations', action='store_true', help='emit experimental guest call continuations')
     args = ap.parse_args()
 
     t0 = time.time()
-    m = Module(args.name, args.nso, args.base)
+    m = Module(args.name, args.nso, args.base, tas_continuations=args.tas_continuations)
     starts = m.boundaries()
     hle = {}
     if args.hle and os.path.exists(args.hle):
@@ -536,6 +556,8 @@ def main():
                 break
         path = os.path.join(args.outdir, f'{args.name}_{nchunks:03d}.c')
         text = ['#include "cpu.h"\n#include "neon_rt.h"\n']
+        if args.tas_continuations:
+            text.append('#include "tas/continuation.h"\n')
         text += [f'void {fname(r)}(Cpu *c);\n' for r in sorted(refs)]
         text += [f'void {sanitize(hle[a])}(Cpu *c);\n' for a in sorted(set(hle) & set(fns))]
         text += ['\n'.join(body), '\n']
@@ -558,6 +580,15 @@ def main():
         f.write(',\n'.join(fname(a) for a in order))
         f.write('};\n')
         f.write(f'const uint32_t {args.name}_fn_count = {len(order)};\n')
+        if args.tas_continuations:
+            resume = sorted(m.resume_owners.items())
+            f.write(f'const uint32_t {args.name}_resume_addrs[] = {{\n')
+            f.write(',\n'.join(hx(pc) for pc, _ in resume) or '0')
+            f.write('};\n')
+            f.write(f'const GuestFn {args.name}_resume_fns[] = {{\n')
+            f.write(',\n'.join(fname(owner) for _, owner in resume) or '0')
+            f.write('};\n')
+            f.write(f'const uint32_t {args.name}_resume_count = {len(resume)};\n')
         write_if_changed(os.path.join(args.outdir, f'{args.name}_table.c'), f.getvalue())
     print(f'{args.name}: wrote {nchunks} chunks, {time.time() - t0:.0f}s total', file=sys.stderr)
 

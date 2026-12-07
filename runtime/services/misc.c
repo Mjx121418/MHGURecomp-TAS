@@ -28,7 +28,7 @@ static void write_uid_list(IpcReq *req) {
     if (c->size >= 16) memcpy(BUFP(c), g_user_id, 16);
 }
 
-static void profile(Service *s, IpcReq *req, IpcResp *resp) {
+SERVICE_OBJECT("IProfile", profile) {
     (void)s;
     switch (req->cmd) {
     case 0: case 1: {  // Get / GetBase -> ProfileBase {uid, u64 timestamp, nickname[0x21]}
@@ -47,7 +47,7 @@ static void profile(Service *s, IpcReq *req, IpcResp *resp) {
     }
 }
 
-static void acc_manager(Service *s, IpcReq *req, IpcResp *resp) {
+SERVICE_OBJECT("IManagerForApplication", acc_manager) {
     (void)s;
     switch (req->cmd) {
     case 0: break;  // CheckAvailability
@@ -73,7 +73,7 @@ SERVICE("acc:u0", acc_u0) {
 }
 
 // ------------------------------------------------------------------ pctl
-static void pctl_service(Service *s, IpcReq *req, IpcResp *resp) {
+SERVICE_OBJECT("IParentalControlService", pctl_service) {
     (void)s;
     switch (req->cmd) {
     case 1031: case 1035: case 1018: OUT(uint8_t, 0) = 0; resp_size(resp, 1); break;  // restrictions off
@@ -183,7 +183,7 @@ SERVICE("set:sys", set_sys) {
 KSharedMem *g_hid_shmem;
 static uint32_t hid_shmem_handle;
 
-static void applet_resource(Service *s, IpcReq *req, IpcResp *resp) {
+SERVICE_OBJECT("IAppletResource", applet_resource) {
     (void)s;
     if (req->cmd == 0) {  // GetSharedMemoryHandle
         if (!g_hid_shmem) g_hid_shmem = kernel_create_shared_memory(0x40000, NULL, &hid_shmem_handle);
@@ -219,3 +219,13 @@ SERVICE("hid", hid) {
     }
 }
 SERVICE("hid:sys", hid_sys) { (void)s; (void)req; resp_size(resp, 0x10); }
+
+bool hid_checkpoint_host(FILE *file, bool restore) {
+    if (!restore) return fwrite(&hid_shmem_handle, sizeof hid_shmem_handle, 1, file) == 1;
+    if (fread(&hid_shmem_handle, sizeof hid_shmem_handle, 1, file) != 1) return false;
+    if (!hid_shmem_handle) return true;
+    KObject *object = handle_get(hid_shmem_handle);
+    if (!object || object->type != KOBJ_SHMEM) return false;
+    g_hid_shmem = (KSharedMem *)object;
+    return true;
+}

@@ -58,6 +58,7 @@ const char *loader_symbol_at(uint32_t addr, uint32_t *offset);
 typedef void (*HostFn)(Cpu *c);
 void dispatch_init(void);
 GuestFn dispatch_lookup(uint32_t addr);
+GuestFn dispatch_resume_lookup(uint32_t addr);
 uint32_t hle_register(const char *name, HostFn fn);  // returns a fake guest address
 HostFn hle_lookup_impl(const char *name);
 void hle_override(uint32_t guest_addr, HostFn fn, const char *name);

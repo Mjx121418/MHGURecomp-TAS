@@ -10,3 +10,16 @@ GAMELIB_EXPORT const GameLibTables *mhgugame_tables(void) {
                                     main_fn_ptrs, sdk_fn_ptrs,  &main_fn_count, &sdk_fn_count};
     return &t;
 }
+
+#ifdef MHGU_TAS_CONTINUATIONS
+extern const uint32_t main_resume_addrs[], sdk_resume_addrs[], main_resume_count, sdk_resume_count;
+extern const GuestFn main_resume_fns[], sdk_resume_fns[];
+
+GAMELIB_EXPORT const GameLibResumeTables *mhgugame_resume_tables(void) {
+    static const GameLibResumeTables tables = {
+        .main = {main_resume_addrs, &main_resume_count, main_resume_fns},
+        .sdk = {sdk_resume_addrs, &sdk_resume_count, sdk_resume_fns},
+    };
+    return &tables;
+}
+#endif

@@ -19,8 +19,21 @@
 const char *g_save_dir = "save";
 
 // ------------------------------------------------------------------ IStorage (the RomFS image)
-static void storage(Service *s, IpcReq *req, IpcResp *resp) {
+static void mount_romfs(void) {
+    static bool opened;
+    if (!opened) {
+        char base[1024];
+        snprintf(base, sizeof base, "%s/romfs", g_game_dir);
+        const char *layers[64];
+        int n = mods_romfs_layers(layers, 64);
+        if (!romfs_open(base, layers, n)) FATAL("cannot read the game's romfs folder (%s)\n", base);
+        opened = true;
+    }
+}
+
+SERVICE_OBJECT("IStorage(romfs)", storage) {
     (void)s;
+    mount_romfs();
     switch (req->cmd) {
     case 0: {  // Read(offset, size) -> B buffer
         uint64_t off = IN(uint64_t, 0), size = IN(uint64_t, 8);
@@ -41,15 +54,7 @@ static void storage(Service *s, IpcReq *req, IpcResp *resp) {
 }
 
 static Service *open_romfs_storage(void) {
-    static bool opened;
-    if (!opened) {
-        char base[1024];
-        snprintf(base, sizeof base, "%s/romfs", g_game_dir);
-        const char *layers[64];
-        int n = mods_romfs_layers(layers, 64);
-        if (!romfs_open(base, layers, n)) FATAL("cannot read the game's romfs folder (%s)\n", base);
-        opened = true;
-    }
+    mount_romfs();
     return service_new("IStorage(romfs)", storage, NULL);
 }
 

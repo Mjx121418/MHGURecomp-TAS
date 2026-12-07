@@ -8,6 +8,7 @@
 #include "hle.h"
 #include "kernel.h"
 #include "mods.h"
+#include "nvn/state.h"
 #include "tas/boot.h"
 #include "tas/kernel.h"
 #include "tas/pacer.h"
@@ -38,13 +39,19 @@ __attribute__((constructor(101))) static void reserve_guest_space(void) {
     exit(1);
 }
 
-static void boot(const char *root) {
+static void boot(const char *root, bool start_guest) {
     char exefs[1024], npdm_path[1024];
     snprintf(exefs, sizeof exefs, "%s/exefs", root);
     snprintf(npdm_path, sizeof npdm_path, "%s/main.npdm", exefs);
 
     char why[512];
     if (!gamelib_load(why, sizeof why)) FATAL("%s\n", why);
+#ifdef MHGU_NULL_BACKEND
+    if (tas_kernel_enabled() && gamelib_resume_tables()) nvn_tas_enable();
+#else
+    if (tas_boot_native_state() && gamelib_resume_tables()) nvn_tas_enable();
+#endif
+    if (tas_boot_native_state() && !nvn_tas_enabled()) FATAL("Native savestates require a game library built with TAS_CONTINUATIONS=1\n");
     loader_load(exefs);
     kernel_init();
     dispatch_init();
@@ -53,6 +60,10 @@ static void boot(const char *root) {
         if (tas_remote_enabled()) tas_inspection_observe_rng();
     } else forge_init();  // (Forge plugins in the mods: runtime/forge.c)
     movelog_init();  // (debug, MHGU_LOG_MOVES: runtime/hle/movelog.c)
+
+    uint32_t init_fn = hle_register("<rtld_init_sdk>", rtld_init_sdk);
+    uint32_t main_init_fn = hle_register("<rtld_init_main>", rtld_init_main);
+    if (!start_guest) return;
 
     uint32_t stack_size = 0x100000;
     int prio = 44;
@@ -69,8 +80,6 @@ static void boot(const char *root) {
 
     uint32_t start = loader_find_symbol("_ZN2nn4init5StartEjjPFvvES2_");
     if (!start) FATAL("nn::init::Start not found\n");
-    uint32_t init_fn = hle_register("<rtld_init_sdk>", rtld_init_sdk);
-    uint32_t main_init_fn = hle_register("<rtld_init_main>", rtld_init_main);
     KThread *t = kernel_create_main_thread(start, stack_size, prio);
     kernel_run_main(t, t->handle, 0, init_fn, main_init_fn);
 }
@@ -130,6 +139,6 @@ int main(int argc, char **argv) {
     tas_remote_start();
     ui_init();
     if (controlled) tas_boot_start(boot, g_game_dir);
-    else boot(g_game_dir);
+    else boot(g_game_dir, true);
     return ui_run(!controlled);
 }

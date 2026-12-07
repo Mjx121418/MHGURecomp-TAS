@@ -66,6 +66,14 @@ void tas_inspection_observe_rng(void) {
     observing_rng = kernel_mapped(GAME_CONTROL, sizeof(uint32_t)) && fnhook_observe(RNG_DRAW, observe_rng);
 }
 
+bool tas_inspection_checkpoint(FILE *file, bool restore) {
+    if (restore)
+        return fread(players, sizeof players, 1, file) == 1 && fread(enemies, sizeof enemies, 1, file) == 1 &&
+               fread(&game_draws, sizeof game_draws, 1, file) == 1 && fread(&global_draws, sizeof global_draws, 1, file) == 1;
+    return fwrite(players, sizeof players, 1, file) == 1 && fwrite(enemies, sizeof enemies, 1, file) == 1 &&
+           fwrite(&game_draws, sizeof game_draws, 1, file) == 1 && fwrite(&global_draws, sizeof global_draws, 1, file) == 1;
+}
+
 static void words(FILE *out, uint32_t base, uint32_t offset, unsigned count) {
     uint32_t values[4];
     if (!read_guest(base, offset, values, count * sizeof *values)) {

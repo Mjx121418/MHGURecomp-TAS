@@ -5,6 +5,7 @@
 #include "clock.h"
 #include "control.h"
 #include "input.h"
+#include "savestate.h"
 
 typedef enum { STARTING, PAUSED, RUNNING, STEPPING, FINISHED } ControlMode;
 
@@ -17,6 +18,8 @@ static uint64_t step_frames, target;
 static InputPacket live_input, requested_input;
 static uint64_t run_start_tick, run_start_ns;
 static uint64_t current_checkpoint, checkpoint_limit;
+static const char *save_path, *save_error;
+static pthread_cond_t saved = PTHREAD_COND_INITIALIZER;
 
 void tas_control_enable(bool live, uint64_t limit) {
     live_mode = live;
@@ -38,7 +41,7 @@ bool tas_control_request(TasControlCommand command, uint64_t frames) {
     if (mode != FINISHED && command == TAS_CONTROL_STOP) {
         pending = command;
         accepted = true;
-    } else if (mode != STARTING && mode != FINISHED && pending == TAS_CONTROL_NONE) {
+    } else if (mode != STARTING && mode != FINISHED && pending == TAS_CONTROL_NONE && !save_path) {
         // Resolve the toggle at keypress time, even if a step is about to reach its target.
         if (command == TAS_CONTROL_TOGGLE)
             command = mode == PAUSED ? TAS_CONTROL_RESUME : TAS_CONTROL_PAUSE;
@@ -59,7 +62,7 @@ TasControlStatus tas_control_status(void) {
     static const char *const names[] = {"starting", "paused", "running", "stepping", "finished"};
     pthread_mutex_lock(&lock);
     TasControlStatus result = {names[mode], current_checkpoint, checkpoint_limit,
-                               pending != TAS_CONTROL_NONE, live_mode, live_input};
+                               pending != TAS_CONTROL_NONE || save_path != NULL, live_mode, live_input};
     pthread_mutex_unlock(&lock);
     return result;
 }
@@ -67,13 +70,27 @@ TasControlStatus tas_control_status(void) {
 const char *tas_control_record_from_here(void) {
     pthread_mutex_lock(&lock);
     const char *error = "Pause a replay before starting a new recording.";
-    if (mode == PAUSED && !live_mode && pending == TAS_CONTROL_NONE) {
+    if (mode == PAUSED && !live_mode && pending == TAS_CONTROL_NONE && !save_path) {
         error = tas_input_record_from_replay((uint32_t)(current_checkpoint - 1));
         if (!error) {
             live_mode = true;
             checkpoint_limit = UINT64_MAX;
             LOG("[tas] recording live input from checkpoint %" PRIu64 "\n", current_checkpoint);
         }
+    }
+    pthread_mutex_unlock(&lock);
+    return error;
+}
+
+const char *tas_control_save_state(const char *path) {
+    pthread_mutex_lock(&lock);
+    const char *error = "Pause at a checkpoint before saving.";
+    if (mode == PAUSED && pending == TAS_CONTROL_NONE && !save_path) {
+        // The socket worker waits here until the controller has finished using its path.
+        save_path = path;
+        pthread_cond_signal(&changed);
+        while (save_path) pthread_cond_wait(&saved, &lock);
+        error = save_error;
     }
     pthread_mutex_unlock(&lock);
     return error;
@@ -116,6 +133,17 @@ bool tas_control_advance(uint64_t checkpoint, uint64_t tick, InputPacket *input,
         pause_at(checkpoint, tick);
 
     for (;;) {
+        if (save_path) {
+            const char *path = save_path;
+            pthread_mutex_unlock(&lock);
+            const char *error = tas_kernel_checkpoint_restriction();
+            if (!error && !tas_save_state(path, checkpoint))
+                error = "Could not save this checkpoint. See the game’s terminal output.";
+            pthread_mutex_lock(&lock);
+            save_error = error;
+            save_path = NULL;
+            pthread_cond_signal(&saved);
+        }
         if (pending == TAS_CONTROL_STOP) {
             LOG("[tas] stopped at checkpoint %" PRIu64 " tick %" PRIu64 "\n", checkpoint, tick);
             pthread_mutex_unlock(&lock);

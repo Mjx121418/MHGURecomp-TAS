@@ -1,5 +1,6 @@
 # Nothing from the game may be committed: no game files, no generated code, no extracted data.
 /generated/
+/generated-*/
 /build/
 /obj/
 /build-linux/
@@ -26,3 +27,4 @@ __pycache__/
 *.7z
 /run2/
 /run3/
+.DS_Store

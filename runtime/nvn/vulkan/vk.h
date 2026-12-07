@@ -90,6 +90,10 @@ VkSpan vk_transient(uint64_t size, uint64_t align);
 VkSpan vk_transient_copy(const void *data, uint64_t size, uint64_t align);
 VkSpan vk_readback(uint64_t size);  // host-cached GPU -> CPU staging (read right after the copy completes)
 bool vk_finish_readback(VkSpan span, uint64_t size);  // submit a pending GPU copy and make it visible to the CPU
+bool vk_checkpoint_drain(void);  // renderer lock held
+bool vk_checkpoint_exec(FILE *file, bool restore);
+bool vk_checkpoint_images(FILE *file, bool restore);
+bool vk_flush_transient(VkSpan span, uint64_t size);
 VkDescriptorSet vk_alloc_set(VkDescriptorSetLayout layout);
 
 // Render passes / framebuffers (exec.c): all attachments LOAD / STORE in GENERAL layout.
@@ -107,13 +111,15 @@ typedef struct TexBackend {
     uint32_t width, height, depth, layers, levels, samples;
     VkImageAspectFlags aspect;
     bool gpu_owned, uploaded, dynamic, compact_shadow;
-    uint64_t data_hash, sample_hash, checked_frame, full_frame;
+    uint64_t data_hash, sample_hash, checked_at, full_frame;
     uint32_t wgen;       // page write tracking generation at the last upload check
     bool presented;
     void *pending_rgba;  // host-produced pixels waiting to be uploaded on the render thread
     uint32_t pending_w, pending_h, pending_stride;
     uint8_t astc_bw, astc_bh;  // ASTC without GPU support: decoded to RGBA8 on upload (runtime/nvn/astc.c)
     bool astc_srgb;
+    NvnTexture *owner;
+    struct TexBackend *next, **link;
 } TexBackend;
 
 TexBackend *vk_tex(NvnTexture *t, bool for_render);  // backend image (uploads CPU contents unless for_render)

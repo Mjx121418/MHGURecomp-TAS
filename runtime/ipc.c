@@ -31,13 +31,184 @@ Service *service_new(const char *name, ServiceHandler h, void *state) {
     return s;
 }
 
-Service *service_lookup(const char *name) {
+static ServiceHandler lookup_handler(const char *name, bool named_port) {
     const ServiceDef *start = __start_services, *stop = __stop_services;
     __asm__("" : "+r"(start), "+r"(stop));
     for (const ServiceDef *d = start; d < stop; d++)
-        if (d->name && !strcmp(d->name, name)) return service_new(name, d->handler, NULL);
+        if ((!named_port || d->named_port) && d->name && !strcmp(d->name, name)) return d->handler;
+    return NULL;
+}
+
+Service *service_lookup(const char *name) {
+    ServiceHandler handler = lookup_handler(name, true);
+    if (handler) return service_new(name, handler, NULL);
     LOG("[ipc] no HLE implementation for service '%s', using logging stub\n", name);
     return service_new(name, stub_handler, NULL);
+}
+
+bool ipc_capture_stateless(const Service *service, TasIpcServiceState *out) {
+    if (!service || service->state || service->on_close || strlen(service->name) >= sizeof out->name)
+        return false;
+    bool stub = service->handler == stub_handler;
+    if (!stub && (!service->handler || lookup_handler(service->name, false) != service->handler)) return false;
+    memset(out, 0, sizeof *out);
+    memcpy(out->name, service->name, strlen(service->name));
+    out->refs = service->refs;
+    out->stub = stub;
+    return true;
+}
+
+Service *ipc_restore_stateless(const TasIpcServiceState *state) {
+    if (!memchr(state->name, '\0', sizeof state->name) || state->stub > 1) return NULL;
+    ServiceHandler handler = state->stub ? stub_handler : lookup_handler(state->name, false);
+    if (!handler) return NULL;
+    Service *service = service_new(state->name, handler, NULL);
+    service->refs = state->refs;
+    return service;
+}
+
+typedef struct { Service *old, *restored; } RebuiltService;
+
+static void rebuild_service(Service **link, RebuiltService *rebuilt, size_t *count) {
+    Service *service = *link;
+    if (!service || service->state || service->on_close) return;
+    for (size_t i = 0; i < *count; i++) {
+        if (service == rebuilt[i].restored) return;
+        if (service == rebuilt[i].old) { *link = rebuilt[i].restored; return; }
+    }
+    TasIpcServiceState state;
+    if (!ipc_capture_stateless(service, &state)) FATAL("TAS IPC: no handler registered for %s\n", service->name);
+    Service *restored = ipc_restore_stateless(&state);
+    if (!restored) FATAL("TAS IPC: could not rebuild %s\n", service->name);
+    rebuilt[(*count)++] = (RebuiltService){service, restored};
+    *link = restored;
+}
+
+size_t ipc_test_rebuild_stateless(KSession *const *sessions, size_t count) {
+    if (!count) return 0;
+    RebuiltService *rebuilt = calloc(count * (1 + sizeof(((Domain *)0)->objs) / sizeof(Service *)), sizeof *rebuilt);
+    if (!rebuilt) FATAL("TAS IPC: could not allocate service table\n");
+    size_t used = 0;
+    for (size_t i = 0; i < count; i++) {
+        KSession *session = sessions[i];
+        rebuild_service(&session->svc, rebuilt, &used);
+        if (!session->domain) continue;
+        for (size_t j = 0; j < sizeof session->domain->objs / sizeof *session->domain->objs; j++)
+            rebuild_service(&session->domain->objs[j], rebuilt, &used);
+    }
+    for (size_t i = 0; i < used; i++) {
+        free((void *)rebuilt[i].old->name);
+        free(rebuilt[i].old);
+    }
+    free(rebuilt);
+    return used;
+}
+
+enum { DOMAIN_SLOTS = sizeof(((Domain *)0)->objs) / sizeof(Service *) };
+typedef struct { uint32_t service, domain; } SessionRef;
+typedef struct { TasIpcServiceState descriptor; uint32_t audio_address; } ServiceRecord;
+typedef struct { uint32_t sessions, domains, services; } IpcCounts;
+
+static uint32_t session_count(KObject *const objects[KERNEL_HANDLE_SLOTS]) {
+    uint32_t count = 0;
+    for (unsigned i = 1; i < KERNEL_HANDLE_SLOTS; i++)
+        if (objects[i] && objects[i]->type == KOBJ_SESSION) count++;
+    return count;
+}
+
+static uint32_t object_id(const void *object, const void **table, uint32_t *count) {
+    if (!object) return 0;
+    for (uint32_t i = 1; i <= *count; i++) if (table[i] == object) return i;
+    table[++*count] = object;
+    return *count;
+}
+
+static bool write_ipc_service(FILE *file, const Service *service) {
+    ServiceRecord record = {0};
+    if (!ipc_capture_stateless(service, &record.descriptor)) {
+        if (strlen(service->name) >= sizeof record.descriptor.name ||
+            !audio_checkpoint_service(service, &record.audio_address)) {
+            LOG("[tas] service cannot be saved at this checkpoint: %s\n", service->name);
+            return false;
+        }
+        memcpy(record.descriptor.name, service->name, strlen(service->name));
+        record.descriptor.refs = service->refs;
+    }
+    return fwrite(&record, sizeof record, 1, file) == 1;
+}
+
+bool ipc_write_checkpoint(FILE *file, KObject *const objects[KERNEL_HANDLE_SLOTS]) {
+    IpcCounts count = {.sessions = session_count(objects)};
+    if (!count.sessions) return fwrite(&count, sizeof count, 1, file) == 1;
+    SessionRef *refs = calloc(count.sessions, sizeof *refs);
+    const void **domains = calloc(count.sessions + 1, sizeof *domains);
+    const void **services = calloc((size_t)count.sessions * (1 + DOMAIN_SLOTS) + 1, sizeof *services);
+    uint32_t (*domain_slots)[DOMAIN_SLOTS] = calloc(count.sessions, sizeof *domain_slots);
+    bool ok = refs && domains && services && domain_slots;
+    if (!ok) goto done;
+    unsigned index = 0;
+    for (unsigned i = 1; i < KERNEL_HANDLE_SLOTS; i++) {
+        if (!objects[i] || objects[i]->type != KOBJ_SESSION) continue;
+        const KSession *session = (const KSession *)objects[i];
+        refs[index++] = (SessionRef){object_id(session->svc, services, &count.services),
+                                     object_id(session->domain, domains, &count.domains)};
+    }
+    for (uint32_t i = 0; i < count.domains; i++) {
+        const Domain *domain = domains[i + 1];
+        for (unsigned j = 0; j < DOMAIN_SLOTS; j++)
+            domain_slots[i][j] = object_id(domain->objs[j], services, &count.services);
+    }
+    ok = fwrite(&count, sizeof count, 1, file) == 1;
+    for (uint32_t i = 1; ok && i <= count.services; i++) ok = write_ipc_service(file, services[i]);
+    ok = ok && fwrite(domain_slots, sizeof *domain_slots, count.domains, file) == count.domains &&
+         fwrite(refs, sizeof *refs, count.sessions, file) == count.sessions;
+done:
+    free(domain_slots);
+    free(services);
+    free(domains);
+    free(refs);
+    return ok;
+}
+
+bool ipc_read_checkpoint(FILE *file, KObject *const objects[KERNEL_HANDLE_SLOTS]) {
+    IpcCounts count;
+    if (fread(&count, sizeof count, 1, file) != 1 || count.sessions != session_count(objects) ||
+        count.domains > count.sessions || count.services > count.sessions + count.domains * DOMAIN_SLOTS) return false;
+    if (!count.sessions) return true;
+    Service **services = calloc(count.services + 1, sizeof *services);
+    Domain **domains = calloc(count.domains + 1, sizeof *domains);
+    bool ok = services && domains;
+    for (uint32_t i = 1; ok && i <= count.services; i++) {
+        ServiceRecord record;
+        ok = fread(&record, sizeof record, 1, file) == 1;
+        if (ok) services[i] = record.audio_address ? audio_restore_service(&record.descriptor, record.audio_address) :
+                                                    ipc_restore_stateless(&record.descriptor);
+        if (ok && !services[i]) LOG("[tas] could not restore IPC service %.64s\n", record.descriptor.name);
+        ok = ok && services[i];
+    }
+    for (uint32_t i = 1; ok && i <= count.domains; i++) {
+        uint32_t slots[DOMAIN_SLOTS];
+        Domain *domain = calloc(1, sizeof *domain);
+        domains[i] = domain;
+        ok = domain && fread(slots, sizeof slots, 1, file) == 1;
+        for (unsigned j = 0; ok && j < DOMAIN_SLOTS; j++) {
+            ok = slots[j] <= count.services;
+            if (ok) domain->objs[j] = services[slots[j]];
+        }
+    }
+    for (unsigned i = 1; ok && i < KERNEL_HANDLE_SLOTS; i++) {
+        if (!objects[i] || objects[i]->type != KOBJ_SESSION) continue;
+        SessionRef ref;
+        ok = fread(&ref, sizeof ref, 1, file) == 1 && ref.service && ref.service <= count.services && ref.domain <= count.domains;
+        if (ok) {
+            KSession *session = (KSession *)objects[i];
+            session->svc = services[ref.service];
+            session->domain = domains[ref.domain];
+        }
+    }
+    free(domains);
+    free(services);
+    return ok;
 }
 
 void ipc_return_object(IpcResp *resp, Service *s) { resp->objects[resp->nobjects++] = s; }

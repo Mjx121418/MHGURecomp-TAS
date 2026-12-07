@@ -14,9 +14,12 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "../../config.h"
 #include "../../overlay.h"
+#include "../../tas/frame_trace.h"
 #include "../../tas/remote.h"
 #include "../../tas/video.h"
+#include "../state.h"
 #include "vk.h"
 
 VkG g_vk;
@@ -52,7 +55,7 @@ static VKAPI_ATTR VkBool32 VKAPI_CALL debug_cb(VkDebugUtilsMessageSeverityFlagBi
 static void create_instance(void) {
     const char *ext[16];
     uint32_t n_ext = 0;
-    if (!tas_remote_enabled() && !tas_video_enabled()) {
+    if (!tas_remote_enabled() && !tas_video_enabled() && !tas_frame_trace_enabled()) {
         Uint32 n_sdl = 0;
         const char *const *sdl_ext = SDL_Vulkan_GetInstanceExtensions(&n_sdl);
         if (!sdl_ext) FATAL("SDL_Vulkan_GetInstanceExtensions: %s\n", SDL_GetError());
@@ -520,10 +523,11 @@ uint32_t nvn_window_origin(void);
 
 static void present_to_capture(TexBackend *b) {
     bool video = tas_video_enabled();
+    bool trace = tas_frame_trace_enabled();
     bool bgra = b->format == VK_FORMAT_B8G8R8A8_UNORM || b->format == VK_FORMAT_B8G8R8A8_SRGB;
     bool rgba = b->format == VK_FORMAT_R8G8B8A8_UNORM || b->format == VK_FORMAT_R8G8B8A8_SRGB;
-    if (video && !(bgra || rgba)) FATAL("TAS video: unsupported presentation format\n");
-    if (!(bgra || rgba) || !(video || tas_remote_frame_due())) {
+    if ((video || trace) && !(bgra || rgba)) FATAL("TAS capture: unsupported presentation format\n");
+    if (!(bgra || rgba) || !(video || trace || tas_remote_frame_due())) {
         vk_submit_extra(VK_NULL_HANDLE, VK_NULL_HANDLE);
         return;
     }
@@ -538,11 +542,12 @@ static void present_to_capture(TexBackend *b) {
                               .imageExtent = {b->width, b->height, 1}};
     vkCmdCopyImageToBuffer(cb, b->image, VK_IMAGE_LAYOUT_GENERAL, out.buf, 1, &copy);
     if (!vk_finish_readback(out, size)) {
-        if (video) FATAL("TAS video: could not read the presented frame\n");
+        if (video || trace) FATAL("TAS capture: could not read the presented frame\n");
         return;
     }
     bool flip_y = nvn_window_origin() == 0;
     if (video) tas_video_write(b->width, b->height, bgra, flip_y, out.ptr);
+    else if (trace) tas_frame_trace_present(g_frames + 1, b->width, b->height, bgra, flip_y, out.ptr);
     else tas_remote_publish_frame(g_frames + 1, b->width, b->height, bgra, flip_y, out.ptr);
 }
 
@@ -551,7 +556,7 @@ void backend_present(NvnTexture *t) {
     TexBackend *b = vk_tex(t, true);
     b->presented = true;
     vk_end_pass();
-    if (tas_remote_enabled() || tas_video_enabled()) present_to_capture(b);
+    if (tas_remote_enabled() || tas_video_enabled() || tas_frame_trace_enabled()) present_to_capture(b);
     else if (frame_begin()) {
         // the game's image, as large as fits with its aspect ratio, centred
         double ww = g_vk.sc_extent.width, wh = g_vk.sc_extent.height, s = fmin(ww / t->width, wh / t->height);
@@ -663,7 +668,7 @@ void backend_init(void) {
     if (done) return;
     done = true;
     create_instance();
-    if (!tas_remote_enabled() && !tas_video_enabled()) {
+    if (!tas_remote_enabled() && !tas_video_enabled() && !tas_frame_trace_enabled()) {
         if (!ui_window()) FATAL("no window\n");
 #ifdef __APPLE__
         if (!SDL_RunOnMainThread(create_surface, NULL, true)) FATAL("SDL_RunOnMainThread: %s\n", SDL_GetError());
@@ -679,4 +684,41 @@ void backend_init(void) {
     if (g_vk.surface) create_swapchain();
     atexit(exit_handler);
     backend_ready = true;
+}
+
+bool renderer_prepare_checkpoint(void) {
+    if (!backend_ready) return !nvn_state->initialized;
+    vk_lock();
+    bool ok = vk_checkpoint_drain();
+    vk_unlock();
+    return ok;
+}
+
+typedef struct {
+    uint32_t driver, vendor, device, width, height;
+    uint8_t pipeline_uuid[VK_UUID_SIZE];
+} DeviceState;
+
+bool renderer_checkpoint(FILE *file, bool restore) {
+    if (!nvn_state->initialized) return true;
+    if (restore) backend_init();
+    vk_lock();
+    DeviceState current = {.driver = g_vk.props.driverVersion, .vendor = g_vk.props.vendorID, .device = g_vk.props.deviceID,
+                           .width = g_render_size[0], .height = g_render_size[1]};
+    memcpy(current.pipeline_uuid, g_vk.props.pipelineCacheUUID, VK_UUID_SIZE);
+    uint64_t frames = g_frames;
+    bool ok;
+    if (restore) {
+        DeviceState stored;
+        ok = fread(&stored, sizeof stored, 1, file) == 1 && !memcmp(&stored, &current, sizeof current) &&
+             fread(&frames, sizeof frames, 1, file) == 1;
+        if (!ok) LOG("[tas] Vulkan savestate does not match this renderer configuration\n");
+    } else {
+        ok = fwrite(&current, sizeof current, 1, file) == 1 && fwrite(&frames, sizeof frames, 1, file) == 1;
+    }
+    if (ok && !(ok = vk_checkpoint_exec(file, restore))) LOG("[tas] invalid NVN executor bindings\n");
+    if (ok && !(ok = vk_checkpoint_images(file, restore))) LOG("[tas] invalid Vulkan texture state\n");
+    if (ok && restore) nvn_state->presents = g_frames = frames;
+    vk_unlock();
+    return ok;
 }

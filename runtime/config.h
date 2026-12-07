@@ -1,8 +1,11 @@
 // Player settings: mhgurecomp.ini in the game folder (written with the defaults when it is missing).
 #pragma once
+#include <stdint.h>
+
 enum { DISPLAY_WINDOWED, DISPLAY_FULLSCREEN, DISPLAY_BORDERLESS };
 enum { FACE_POSITION, FACE_LABEL };
 enum { DOCKED_WIDTH = 1920, DOCKED_HEIGHT = 1080 };
+extern uint32_t g_render_size[2];
 
 typedef struct {
     int display_mode;         // DISPLAY_*

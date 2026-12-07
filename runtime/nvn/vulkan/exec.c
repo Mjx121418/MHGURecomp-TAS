@@ -22,6 +22,7 @@
 #include "../../kernel.h"
 #include "../../tas/remote.h"
 #include "../../tas/video.h"
+#include "../state.h"
 #include "shaders.h"
 #include "vk.h"
 
@@ -172,6 +173,11 @@ void vk_submit_extra(VkSemaphore wait, VkSemaphore signal) {
 
 static void renderer_submit(void) { vk_submit_extra(VK_NULL_HANDLE, VK_NULL_HANDLE); }
 
+bool vk_checkpoint_drain(void) {
+    renderer_submit();
+    return wait_for_seq(submit_seq, wait_timeout_ns);
+}
+
 void renderer_flush(void) {
     if (vk_exiting()) return;
     vk_lock();
@@ -275,6 +281,11 @@ VkSpan vk_transient_copy(const void *data, uint64_t size, uint64_t align) {
     VkSpan s = vk_transient(size ? size : 16, align);
     if (size) memcpy(s.ptr, data, size);
     return s;
+}
+
+bool vk_flush_transient(VkSpan span, uint64_t size) {
+    return active >= 0 && chunks[active].buf == span.buf &&
+           vmaFlushAllocation(g_vk.vma, chunks[active].mem, span.off, size) == VK_SUCCESS;
 }
 
 // GPU -> CPU copies: one grow-only host-cached buffer (every user waits for the GPU and reads before the next one).
@@ -627,7 +638,7 @@ typedef struct {
 
 typedef struct { uint64_t addr, size; } Range;
 
-static struct {
+typedef struct {
     RtState rt;
     bool rt_dirty;
     NvnProgram *program;
@@ -651,7 +662,38 @@ static struct {
     uint32_t restart_index;
     float alpha_ref;
     uint64_t copy_row_stride, copy_image_stride;
-} st;
+} ExecState;
+static ExecState st;
+
+static bool valid_pool(const NvnDescPool *pool, bool sampler) {
+    if (!pool) return true;
+    if (!nvn_allocation_is(pool, sizeof *pool, sampler ? NVN_SAMPLER_POOL : NVN_TEXTURE_POOL) || pool->count < 0)
+        return false;
+    size_t entry = sampler ? sizeof(NvnSamplerDesc) : sizeof(NvnTexEntry);
+    return nvn_allocation_is(pool->entries, (size_t)pool->count * entry,
+                             sampler ? NVN_SAMPLER_ENTRIES : NVN_TEXTURE_ENTRIES);
+}
+
+bool vk_checkpoint_exec(FILE *file, bool restore) {
+    ExecState saved;
+    if (restore) {
+        if (fread(&saved, sizeof saved, 1, file) != 1) return false;
+    } else saved = st;
+    if (saved.rt.ncolor < 0 || saved.rt.ncolor > 8 || saved.nattrib < 0 || saved.nattrib > 16 ||
+        saved.nstream < 0 || saved.nstream > 16 ||
+        (saved.program && !nvn_allocation_is(saved.program, sizeof *saved.program, NVN_PROGRAM)) ||
+        !valid_pool(saved.tpool, false) || !valid_pool(saved.spool, true)) return false;
+    for (int i = 0; i < saved.rt.ncolor; i++) {
+        NvnTexture *t = saved.rt.color[i];
+        if (t && !nvn_allocation_is(t, sizeof *t, NVN_TEXTURE)) return false;
+    }
+    if (saved.rt.depth && !nvn_allocation_is(saved.rt.depth, sizeof *saved.rt.depth, NVN_TEXTURE)) return false;
+    for (int i = saved.rt.ncolor; i < 8; i++) saved.rt.color[i] = NULL;
+    saved.rt_dirty = true;
+    if (!restore) return fwrite(&saved, sizeof saved, 1, file) == 1;
+    st = saved;
+    return true;
+}
 
 uint32_t nvn_window_origin(void);
 uint32_t nvn_depth_mode(void);

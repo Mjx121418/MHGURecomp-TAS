@@ -5,15 +5,23 @@ import TASWire
 import UniformTypeIdentifiers
 
 struct LaunchOptions {
-    enum Backend: String, CaseIterable { case native = "Native", vm = "VM" }
+    enum Backend: String, CaseIterable { case native = "Native", nativeState = "Native Savestates", vm = "VM" }
     enum NativeAction: String, CaseIterable { case record = "New Recording", replay = "Replay Movie" }
+    enum NativeStateAction: String, CaseIterable {
+        case record = "New Recording", replay = "Replay Movie", restore = "Load State"
+    }
     enum VMAction: String, CaseIterable { case record = "New Recording", restore = "Load Snapshot" }
 
     var backend = Backend.native
     var nativeAction = NativeAction.record
+    var nativeStateAction = NativeStateAction.record
     var vmAction = VMAction.record
     var executable = LaunchOptions.existingPath("build/mhgurecomp")
+    var stateExecutable = LaunchOptions.existingPath("build-native-graphics-state/mhgurecomp")
     var gameData = LaunchOptions.environmentPath("MHGU_GAME_DIR")
+    var stateGameData = LaunchOptions.environmentPath("MHGU_GAME_DIR") ??
+        LaunchOptions.existingPath("../MHGURecomp/build/data")
+    var nativeState: URL?
     var nativeSave = LaunchOptions.environmentPath("MHGU_SAVE_DIR")
     var movie: URL?
     var replayFrames = ""
@@ -54,6 +62,10 @@ struct LauncherView: View {
                     Picker("Session", selection: $options.nativeAction) {
                         ForEach(LaunchOptions.NativeAction.allCases, id: \.self) { Text($0.rawValue).tag($0) }
                     }
+                case .nativeState:
+                    Picker("Session", selection: $options.nativeStateAction) {
+                        ForEach(LaunchOptions.NativeStateAction.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                    }
                 case .vm:
                     Picker("Session", selection: $options.vmAction) {
                         ForEach(LaunchOptions.VMAction.allCases, id: \.self) { Text($0.rawValue).tag($0) }
@@ -78,6 +90,21 @@ struct LauncherView: View {
                             .help(options.exportVideo ? "Leave blank to export the entire movie." :
                                   "Enter 0 to pause before applying any recorded input.")
                         Toggle("Export MP4", isOn: $options.exportVideo)
+                    }
+                case .nativeState:
+                    path("Game Executable", $options.stateExecutable)
+                        .help("Choose the Vulkan build compiled with TAS_CONTINUATIONS=1.")
+                    path("Game Data", $options.stateGameData, selection: .directory, fallback: "Next to the game executable")
+                    if options.nativeStateAction == .restore {
+                        path("State Folder", $options.nativeState, selection: .directory)
+                    } else {
+                        path("Starting Save", $options.nativeSave, selection: .save, fallback: "Empty save")
+                            .help("Choose the folder containing save_0 or select save_0/system.")
+                        if options.nativeStateAction == .replay {
+                            path("Input Movie", $options.movie)
+                            TextField("Pause After Frames", text: $options.replayFrames, prompt: Text("End of movie"))
+                                .help("Enter 0 to pause before applying any recorded input.")
+                        }
                     }
                 case .vm:
                     path("VM Launcher", $options.helper)
@@ -147,16 +174,27 @@ struct LauncherView: View {
     private func launch() {
         do {
             var environment = ProcessInfo.processInfo.environment
-            environment.removeValue(forKey: "MHGU_TAS_INPUT_SCRIPT")
-            environment.removeValue(forKey: "MHGU_TAS_RECORD_INPUT")
-            environment.removeValue(forKey: "MHGU_TAS_BOOT_CHECKPOINTS")
-            environment.removeValue(forKey: "MHGU_TAS_VIDEO")
+            for key in ["MHGU_TAS_INPUT_SCRIPT", "MHGU_TAS_RECORD_INPUT", "MHGU_TAS_BOOT_CHECKPOINTS",
+                        "MHGU_TAS_VIDEO", "MHGU_TAS_NATIVE_STATE", "MHGU_TAS_LOAD_STATE", "MHGU_TAS_SAVE_STATE",
+                        "MHGU_TAS_SAVE_CHECKPOINT", "MHGU_TAS_FRAME_TRACE"] {
+                environment.removeValue(forKey: key)
+            }
             switch options.backend {
-            case .native:
-                let executable = try require(options.executable, "the game executable")
-                environment["MHGU_GAME_DIR"] = options.gameData?.path
+            case .native, .nativeState:
+                let states = options.backend == .nativeState
+                let executable = try require(states ? options.stateExecutable : options.executable, "the game executable")
+                environment["MHGU_GAME_DIR"] = (states ? options.stateGameData : options.gameData)?.path
+                if states {
+                    environment["MHGU_TAS_NATIVE_STATE"] = "1"
+                    environment["MHGU_NO_AUDIO"] = "1"
+                    if options.nativeStateAction == .restore {
+                        let slot = try NativeStateSlot(opening: require(options.nativeState, "a native state folder"))
+                        model.launch(executable, environment: environment, nativeState: slot)
+                        return
+                    }
+                }
                 environment["MHGU_SAVE_DIR"] = try startingSave(options.nativeSave)
-                let replay = options.nativeAction == .replay
+                let replay = states ? options.nativeStateAction == .replay : options.nativeAction == .replay
                 var video: VideoOutput?
                 if replay {
                     let movie = try require(options.movie, "an input movie")
@@ -167,7 +205,7 @@ struct LauncherView: View {
                     }
                     environment["MHGU_TAS_INPUT_SCRIPT"] = movie.path
                     environment["MHGU_TAS_BOOT_CHECKPOINTS"] = String(UInt64(frames) + 1)
-                    if options.exportVideo {
+                    if !states && options.exportVideo {
                         guard frames > 0 else { throw ProtocolError.invalidMessage("Select at least one frame interval for video export.") }
                         guard let destination = chooseVideoOutput(for: movie) else { return }
                         guard !FileManager.default.fileExists(atPath: destination.path) else {

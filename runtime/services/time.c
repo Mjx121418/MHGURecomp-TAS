@@ -32,7 +32,7 @@ static void time_shmem_map(KSharedMem *s) {
     write_system_context(m + 0x88);     // network system clock
 }
 
-static void system_clock(Service *s, IpcReq *req, IpcResp *resp) {
+SERVICE_OBJECT("ISystemClock", system_clock) {
     (void)s;
     switch (req->cmd) {
     case 0: OUT(int64_t, 0) = unix_now(); resp_size(resp, 8); break;
@@ -41,7 +41,7 @@ static void system_clock(Service *s, IpcReq *req, IpcResp *resp) {
     }
 }
 
-static void steady_clock(Service *s, IpcReq *req, IpcResp *resp) {
+SERVICE_OBJECT("ISteadyClock", steady_clock) {
     (void)s;
     switch (req->cmd) {
     case 0:
@@ -81,7 +81,7 @@ static void to_calendar(int64_t t, IpcResp *resp, bool utc) {
     resp_size(resp, 0x20);
 }
 
-static void timezone_service(Service *s, IpcReq *req, IpcResp *resp) {
+SERVICE_OBJECT("ITimeZoneService", timezone_service) {
     (void)s;
     switch (req->cmd) {
     case 0: memcpy(resp->data, "UTC", 4); resp_size(resp, 0x24); break;
@@ -140,4 +140,14 @@ SERVICE("time:s", time_s) { static_service(s, req, resp); }
 HLE_FUNC("_ZN2nn4time23StandardUserSystemClock14GetCurrentTimeEPNS0_9PosixTimeE", time_std_user_now) {
     if (ARG(0)) { int64_t t = unix_now(); memcpy(ARGP(0), &t, 8); }
     RET(0);
+}
+
+bool time_checkpoint_host(FILE *file, bool restore) {
+    if (!restore) return fwrite(&g_shmem_handle, sizeof g_shmem_handle, 1, file) == 1;
+    if (fread(&g_shmem_handle, sizeof g_shmem_handle, 1, file) != 1) return false;
+    if (!g_shmem_handle) return true;
+    KObject *object = handle_get(g_shmem_handle);
+    if (!object || object->type != KOBJ_SHMEM) return false;
+    ((KSharedMem *)object)->on_map = time_shmem_map;
+    return true;
 }

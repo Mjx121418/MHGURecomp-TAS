@@ -6,18 +6,19 @@
 #include <string.h>
 
 #include "nvn.h"
+#include "state.h"
 
 #define JUMP_RESERVE (sizeof(CmdRec) + 8)
 
 static NvnCmdBuf *cb_of(uint64_t guest) { return HOST(NvnCmdBuf, guest); }
 
 NVN(nvnCommandBufferInitialize) {
-    NvnCmdBuf *cb = calloc(1, sizeof *cb);
+    NvnCmdBuf *cb = nvn_alloc(1, sizeof *cb);
     cb->guest = A(0);
     SET_HOST(A(0), cb);
     RET(1);
 }
-NVN(nvnCommandBufferFinalize) { free(cb_of(A(0))); SET_HOST(A(0), 0); }
+NVN(nvnCommandBufferFinalize) { nvn_free(cb_of(A(0))); SET_HOST(A(0), 0); }
 NVN(nvnCommandBufferSetDebugLabel) { (void)c; NVN_NOOP(); }
 
 static CmdRec *raw_rec(uint64_t at, uint32_t op, uint32_t size) {
@@ -246,19 +247,18 @@ NVN(nvnCommandBufferSetProgramSubroutines) { (void)c; NVN_NOOP(); }
 NVN(nvnCommandBufferSaveZCullData) { (void)c; NVN_NOOP(); }
 NVN(nvnCommandBufferRestoreZCullData) { (void)c; NVN_NOOP(); }
 
-static uint64_t copy_row_stride, copy_image_stride;
 NVN(nvnCommandBufferSetCopyRowStride) {
-    copy_row_stride = (uint32_t)A(1);
+    nvn_state->copy_row_stride = (uint32_t)A(1);
     CmdRec *r = record(c, CMD_SET_COPY_STRIDES, 0, na_);
-    r->x[0] = copy_row_stride; r->x[1] = copy_image_stride;
+    r->x[0] = nvn_state->copy_row_stride; r->x[1] = nvn_state->copy_image_stride;
 }
 NVN(nvnCommandBufferSetCopyImageStride) {
-    copy_image_stride = (uint32_t)A(1);
+    nvn_state->copy_image_stride = (uint32_t)A(1);
     CmdRec *r = record(c, CMD_SET_COPY_STRIDES, 0, na_);
-    r->x[0] = copy_row_stride; r->x[1] = copy_image_stride;
+    r->x[0] = nvn_state->copy_row_stride; r->x[1] = nvn_state->copy_image_stride;
 }
-NVN(nvnCommandBufferGetCopyRowStride) { RET(copy_row_stride); }
-NVN(nvnCommandBufferGetCopyImageStride) { RET(copy_image_stride); }
+NVN(nvnCommandBufferGetCopyRowStride) { RET(nvn_state->copy_row_stride); }
+NVN(nvnCommandBufferGetCopyImageStride) { RET(nvn_state->copy_image_stride); }
 
 // ---- clears
 NVN(nvnCommandBufferClearColor) { record_copy(c, na_, CMD_CLEAR_COLOR, 2, 16); }

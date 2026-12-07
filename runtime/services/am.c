@@ -31,7 +31,7 @@ static uint32_t new_event(void) {
 
 #define UNHANDLED(iface) LOG("[am] %s cmd %u (unhandled, ok)\n", iface, req->cmd)
 
-static void common_state_getter(Service *s, IpcReq *req, IpcResp *resp) {
+SERVICE_OBJECT("ICommonStateGetter", common_state_getter) {
     (void)s;
     switch (req->cmd) {
     case 0: resp->copy_handles[resp->ncopy++] = msg_event_r; break;  // GetEventHandle
@@ -57,7 +57,7 @@ static void common_state_getter(Service *s, IpcReq *req, IpcResp *resp) {
     }
 }
 
-static void self_controller(Service *s, IpcReq *req, IpcResp *resp) {
+SERVICE_OBJECT("ISelfController", self_controller) {
     (void)s;
     switch (req->cmd) {
     case 0: LOG("[am] application requested exit\n"); exit(0);
@@ -76,7 +76,7 @@ static void self_controller(Service *s, IpcReq *req, IpcResp *resp) {
     }
 }
 
-static void window_controller(Service *s, IpcReq *req, IpcResp *resp) {
+SERVICE_OBJECT("IWindowController", window_controller) {
     (void)s;
     switch (req->cmd) {
     case 1: OUT(uint64_t, 0) = 0x1234; resp_size(resp, 8); break;  // GetAppletResourceUserId
@@ -90,6 +90,12 @@ static void generic_ok(Service *s, IpcReq *req, IpcResp *resp) {
 }
 
 // ------------------------------------------------------------------ IStorage / IStorageAccessor
+SERVICE_ENTRY("IAudioController", generic_ok, false);
+SERVICE_ENTRY("IDisplayController", generic_ok, false);
+SERVICE_ENTRY("IProcessWindingController", generic_ok, false);
+SERVICE_ENTRY("ILibraryAppletCreator", generic_ok, false);
+SERVICE_ENTRY("IDebugFunctions", generic_ok, false);
+
 typedef struct { uint8_t *data; uint64_t size; } AmStorage;
 
 static void storage_accessor(Service *s, IpcReq *req, IpcResp *resp) {
@@ -132,7 +138,7 @@ static Service *new_am_storage(const void *data, uint64_t size) {
 extern const uint8_t g_user_id[16];
 const char *settings_language(void);
 
-static void application_functions(Service *s, IpcReq *req, IpcResp *resp) {
+SERVICE_OBJECT("IApplicationFunctions", application_functions) {
     (void)s;
     switch (req->cmd) {
     case 1:  // PopLaunchParameter(kind)
@@ -163,7 +169,7 @@ static void application_functions(Service *s, IpcReq *req, IpcResp *resp) {
     }
 }
 
-static void application_proxy(Service *s, IpcReq *req, IpcResp *resp) {
+SERVICE_OBJECT("IApplicationProxy", application_proxy) {
     (void)s;
     static const struct { int cmd; const char *name; ServiceHandler h; } subs[] = {
         {0, "ICommonStateGetter", common_state_getter},
@@ -193,7 +199,7 @@ SERVICE("appletOE", applet_oe) {
 }
 
 // ------------------------------------------------------------------ apm
-static void apm_session(Service *s, IpcReq *req, IpcResp *resp) {
+SERVICE_OBJECT("apm:ISession", apm_session) {
     (void)s;
     if (req->cmd == 1) { OUT(uint32_t, 0) = 0x92220008; resp_size(resp, 4); }  // GetPerformanceConfiguration
 }
@@ -205,7 +211,7 @@ SERVICE("apm", apm) {
 }
 
 // ------------------------------------------------------------------ lm (guest log output)
-static void lm_logger(Service *s, IpcReq *req, IpcResp *resp) {
+SERVICE_OBJECT("lm:ILogger", lm_logger) {
     (void)s; (void)resp;
     if (req->cmd != 0) return;
     IpcBuf *b = in_buf(req, 0);
@@ -230,4 +236,20 @@ static void lm_logger(Service *s, IpcReq *req, IpcResp *resp) {
 SERVICE("lm", lm) {
     (void)s;
     if (req->cmd == 0) ipc_return_object(resp, service_new("lm:ILogger", lm_logger, NULL));
+}
+
+bool am_checkpoint_host(FILE *file, bool restore) {
+    uint32_t header[4] = {msg_event_r, msg_event_w, (uint32_t)msg_count, preselected_popped};
+    if (!restore)
+        return fwrite(header, sizeof header, 1, file) == 1 &&
+               fwrite(msg_queue, sizeof *msg_queue, msg_count, file) == (size_t)msg_count;
+    if (fread(header, sizeof header, 1, file) != 1 || header[2] > sizeof msg_queue / sizeof *msg_queue ||
+        header[3] > 1 || fread(msg_queue, sizeof *msg_queue, header[2], file) != header[2]) return false;
+    msg_event_r = header[0];
+    msg_event_w = header[1];
+    msg_count = (int)header[2];
+    preselected_popped = header[3];
+    if (!msg_event_r) return !msg_event_w && !msg_count;
+    msg_event = handle_get(msg_event_r);
+    return msg_event && msg_event->type == KOBJ_EVENT && handle_get(msg_event_w) == msg_event;
 }

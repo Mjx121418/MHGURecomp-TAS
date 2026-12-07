@@ -49,14 +49,22 @@ static uint64_t poll_deadline(const Cpu *cpu) {
     return origin + first;
 }
 
+void tas_pacer_resume_clock(Cpu *cpu) {
+    fnhook_call_original(cpu, CLOCK_WRAPPER);
+}
+
+void tas_pacer_resume_boundary(Cpu *cpu) {
+    fnhook_call_original(cpu, PACER);
+}
+
 static void read_clock(Cpu *cpu) {
     if (cpu->r[14] == POLL_RETURN) tas_kernel_sleep_until(poll_deadline(cpu));
-    fnhook_call_original(cpu, CLOCK_WRAPPER);
+    tas_pacer_resume_clock(cpu);
 }
 
 static void enter_pacer(Cpu *cpu) {
     tas_kernel_boundary();
-    fnhook_call_original(cpu, PACER);
+    tas_pacer_resume_boundary(cpu);
 }
 
 void tas_pacer_install(void) {

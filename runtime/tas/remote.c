@@ -24,10 +24,10 @@
 
 // See docs/TAS-FRONTEND-PROTOCOL.md. One socket worker owns all transport I/O.
 enum { CMD_STATE = 1, CMD_FRAME, CMD_PAUSE, CMD_RESUME, CMD_STEP, CMD_INPUT, CMD_EXPORT, CMD_STOP };
-enum { CMD_SNAPSHOT_READY = 11, CMD_STARTING_SAVE = 12, CMD_RECORD_FROM_HERE = 13, VM_PORT = 4053 };
+enum { CMD_NATIVE_SAVE = 9, CMD_SNAPSHOT_READY = 11, CMD_STARTING_SAVE = 12, CMD_RECORD_FROM_HERE = 13, VM_PORT = 4053 };
 enum { REPLY_OK = 0x80, REPLY_ERROR, REPLY_STATE, REPLY_FRAME, REPLY_MOVIE };
 enum { FRAME_HEADER = 17, FRAME_WIDTH = 960, FRAME_MAX_BYTES = 32 << 20, CHECKPOINT_MAX_BYTES = 16384 };
-enum { VM_WRITE_CHUNK = 16 << 10 };
+enum { VM_WRITE_CHUNK = 16 << 10, STATE_PATH_BYTES = 4096 };
 static const char wire_magic[] = "MHGUTAS1-UI";
 
 static bool enabled, vm_transport;
@@ -78,6 +78,31 @@ static void put_u64(uint8_t *p, uint64_t x) {
     put_u32(p + 4, (uint32_t)x);
 }
 
+bool tas_remote_checkpoint_preview(FILE *file, bool restore) {
+    pthread_mutex_lock(&snapshots);
+    bool ok;
+    if (restore) {
+        uint32_t size;
+        ok = fread(&size, sizeof size, 1, file) == 1 &&
+             (!size || (size >= FRAME_HEADER && size <= FRAME_MAX_BYTES + FRAME_HEADER));
+        if (ok && size) {
+            uint8_t *bytes = malloc(size);
+            ok = bytes && fread(bytes, 1, size, file) == size;
+            if (ok) {
+                free(frame.bytes);
+                frame.bytes = bytes;
+                frame.size = size;
+                frame.number = get_u64(bytes);
+            } else free(bytes);
+        }
+    } else {
+        ok = fwrite(&frame.size, sizeof frame.size, 1, file) == 1 &&
+             (!frame.size || fwrite(frame.bytes, 1, frame.size, file) == frame.size);
+    }
+    pthread_mutex_unlock(&snapshots);
+    return ok;
+}
+
 bool tas_remote_frame_due(void) {
     if (!enabled) return false;
     static uint64_t next_capture;
@@ -98,7 +123,7 @@ bool tas_remote_wait_for_frame(void) {
 }
 
 bool tas_remote_wait_for_shader_build(void) {
-    if (!vm_transport) return tas_boot_replaying();
+    if (!vm_transport) return tas_boot_frontend_state() || tas_boot_replaying();
     const char *mode = tas_control_status().mode;
     return !strcmp(mode, "running") || !strcmp(mode, "stepping");
 }
@@ -183,13 +208,13 @@ static bool send_state(int socket_fd) {
     int n = snprintf(body, sizeof body,
                      "{\"mode\":\"%s\",\"checkpoint\":%" PRIu64 ",\"limit\":%" PRIu64
                      ",\"pending\":%s,\"live\":%s,\"canExport\":%s,"
-                     "\"buttons\":%" PRIu64 ",\"sticks\":[%d,%d,%d,%d],\"inspection\":%s%s}",
+                     "\"buttons\":%" PRIu64 ",\"sticks\":[%d,%d,%d,%d],\"inspection\":%s%s%s}",
                      state.mode, state.checkpoint, state.limit == UINT64_MAX ? 0 : state.limit,
                      state.pending ? "true" : "false", state.live ? "true" : "false",
                      tas_input_can_export() ? "true" : "false", state.input.buttons,
                      state.input.sticks[0], state.input.sticks[1], state.input.sticks[2], state.input.sticks[3], inspection,
-                     vm_transport ? ",\"supportsSavestates\":true" :
-                     !state.live ? ",\"supportsReplayRecording\":true" : "");
+                     vm_transport || tas_boot_frontend_state() ? ",\"supportsSavestates\":true" : "",
+                     !vm_transport && !state.live ? ",\"supportsReplayRecording\":true" : "");
     if (n < 0 || (size_t)n >= sizeof body) return fail(socket_fd, "Could not serialize the checkpoint.");
     return reply(socket_fd, REPLY_STATE, body, (uint32_t)n);
 }
@@ -234,6 +259,17 @@ static bool set_input(int socket_fd, const uint8_t *data) {
 }
 
 static bool command(int socket_fd, uint8_t kind, uint32_t size, const uint8_t *data) {
+    if (kind == CMD_NATIVE_SAVE) {
+        if (vm_transport || !tas_boot_frontend_state())
+            return fail(socket_fd, "This session has no native savestate backend.");
+        if (!size || size > STATE_PATH_BYTES || memchr(data, 0, size))
+            return fail(socket_fd, "Invalid native savestate path.");
+        char path[STATE_PATH_BYTES + 1];
+        memcpy(path, data, size);
+        path[size] = '\0';
+        const char *error = tas_control_save_state(path);
+        return error ? fail(socket_fd, error) : reply(socket_fd, REPLY_OK, NULL, 0);
+    }
     static const uint8_t lengths[] = {
         [CMD_STATE] = 0, [CMD_FRAME] = 8, [CMD_PAUSE] = 0, [CMD_RESUME] = 0,
         [CMD_STEP] = 4, [CMD_INPUT] = 10, [CMD_EXPORT] = 0, [CMD_STOP] = 0,
@@ -282,10 +318,11 @@ static bool command(int socket_fd, uint8_t kind, uint32_t size, const uint8_t *d
 }
 
 static bool serve_request(int socket_fd) {
-    uint8_t header[5], data[10];
+    uint8_t header[5], data[STATE_PATH_BYTES];
     if (!read_exact(socket_fd, header, sizeof header)) return false;
     uint32_t size = get_u32(header + 1);
-    return size <= sizeof data && read_exact(socket_fd, data, size) && command(socket_fd, header[0], size, data);
+    uint32_t max = header[0] == CMD_NATIVE_SAVE ? STATE_PATH_BYTES : 10;
+    return size <= max && read_exact(socket_fd, data, size) && command(socket_fd, header[0], size, data);
 }
 
 static void *serve(void *arg) {
@@ -457,6 +494,7 @@ void tas_remote_start(void) {
 bool tas_remote_enabled(void) { return false; }
 bool tas_remote_is_vm(void) { return false; }
 void tas_remote_checkpoint(uint64_t index, uint64_t tick) { (void)index; (void)tick; }
+bool tas_remote_checkpoint_preview(FILE *file, bool restore) { (void)file; (void)restore; return false; }
 bool tas_remote_frame_due(void) { return false; }
 bool tas_remote_wait_for_frame(void) { return false; }
 bool tas_remote_wait_for_shader_build(void) { return tas_boot_replaying(); }

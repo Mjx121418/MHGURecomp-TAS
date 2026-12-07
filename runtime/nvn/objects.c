@@ -6,8 +6,7 @@
 
 #include "../kernel.h"
 #include "nvn.h"
-
-static uint64_t next_debug_id = 1;
+#include "state.h"
 
 // ================================================================== device
 static uint32_t device_integer(uint32_t which) {
@@ -34,8 +33,7 @@ NVN(nvnDeviceBuilderSetDefaults) { G(uint32_t, A(0), 0) = 0; }
 NVN(nvnDeviceBuilderSetFlags) { G(uint32_t, A(0), 0) = (uint32_t)A(1); }
 NVN(nvnDeviceBuilderGetFlags) { RET(G(uint32_t, A(0), 0)); }
 NVN(nvnDeviceInitialize) {
-    static bool once;
-    if (!once) { once = true; backend_init(); }
+    if (!nvn_state->initialized) { nvn_state->initialized = true; backend_init(); }
     LOG("[nvn] device initialized\n");
     RET(1);
 }
@@ -54,13 +52,12 @@ NVN(nvnDeviceGetSeparateTextureHandle) { RET64(A(1) & 0xFFFFF); }
 NVN(nvnDeviceGetSeparateSamplerHandle) { RET64((A(1) & 0xFFF) << 20); }
 NVN(nvnDeviceInstallDebugCallback) { (void)c; }
 NVN(nvnDeviceGenerateDebugDomainId) { RET(1); }
-static uint32_t window_origin, depth_mode;
-NVN(nvnDeviceSetWindowOriginMode) { window_origin = (uint32_t)A(1); LOG("[nvn] window origin mode %u\n", window_origin); }
-uint32_t nvn_window_origin(void) { return window_origin; }
-uint32_t nvn_depth_mode(void) { return depth_mode; }
-NVN(nvnDeviceGetWindowOriginMode) { RET(window_origin); }
-NVN(nvnDeviceSetDepthMode) { depth_mode = (uint32_t)A(1); LOG("[nvn] depth mode %u\n", depth_mode); }
-NVN(nvnDeviceGetDepthMode) { RET(depth_mode); }
+NVN(nvnDeviceSetWindowOriginMode) { nvn_state->window_origin = (uint32_t)A(1); LOG("[nvn] window origin mode %u\n", nvn_state->window_origin); }
+uint32_t nvn_window_origin(void) { return nvn_state->window_origin; }
+uint32_t nvn_depth_mode(void) { return nvn_state->depth_mode; }
+NVN(nvnDeviceGetWindowOriginMode) { RET(nvn_state->window_origin); }
+NVN(nvnDeviceSetDepthMode) { nvn_state->depth_mode = (uint32_t)A(1); LOG("[nvn] depth mode %u\n", nvn_state->depth_mode); }
+NVN(nvnDeviceGetDepthMode) { RET(nvn_state->depth_mode); }
 NVN(nvnDeviceRegisterFastClearColor) { RET(1); }
 NVN(nvnDeviceRegisterFastClearColori) { RET(1); }
 NVN(nvnDeviceRegisterFastClearColorui) { RET(1); }
@@ -117,7 +114,7 @@ NVN(nvnQueueFinish) { (void)c; renderer_sync(); }
 
 static NvnSync *sync_of(uint64_t guest) {
     NvnSync *s = HOST(NvnSync, guest);
-    if (!s) { s = calloc(1, sizeof *s); SET_HOST(guest, s); }
+    if (!s) { s = nvn_alloc_typed(1, sizeof *s, NVN_SYNC); SET_HOST(guest, s); }
     return s;
 }
 NVN(nvnQueueFenceSync) { NvnSync *s = sync_of(A(1)); s->signaled = 1; s->seq = renderer_fence_seq(); }
@@ -125,8 +122,8 @@ void nvn_sync_set_seq(uint64_t guest, uint64_t seq) { NvnSync *s = sync_of(guest
 NVN(nvnQueueWaitSync) { RET(1); }
 
 // ================================================================== sync / event
-NVN(nvnSyncInitialize) { SET_HOST(A(0), calloc(1, sizeof(NvnSync))); RET(1); }
-NVN(nvnSyncFinalize) { free(HOST(NvnSync, A(0))); SET_HOST(A(0), 0); }
+NVN(nvnSyncInitialize) { SET_HOST(A(0), nvn_alloc_typed(1, sizeof(NvnSync), NVN_SYNC)); RET(1); }
+NVN(nvnSyncFinalize) { nvn_free(HOST(NvnSync, A(0))); SET_HOST(A(0), 0); }
 NVN(nvnSyncSetDebugLabel) { (void)c; }
 NVNS(nvnSyncWait, "il") {  // (sync, u64 timeout) -> NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED
     renderer_wait_seq(sync_of(A(0))->seq);
@@ -167,7 +164,7 @@ NVN(nvnMemoryPoolBuilderGetMemory) { RET(G(uint64_t, A(0), 0x10)); }
 NVN(nvnMemoryPoolBuilderGetSize) { RET(G(uint64_t, A(0), 0x18)); }
 
 NVN(nvnMemoryPoolInitialize) {
-    NvnPool *p = calloc(1, sizeof *p);
+    NvnPool *p = nvn_alloc(1, sizeof *p);
     p->storage = G(uint64_t, A(1), 0x10);
     p->size = G(uint64_t, A(1), 0x18);
     p->flags = G(uint32_t, A(1), 8);
@@ -175,7 +172,7 @@ NVN(nvnMemoryPoolInitialize) {
     SET_HOST(A(0), p);
     RET(1);
 }
-NVN(nvnMemoryPoolFinalize) { free(HOST(NvnPool, A(0))); SET_HOST(A(0), 0); }
+NVN(nvnMemoryPoolFinalize) { nvn_free(HOST(NvnPool, A(0))); SET_HOST(A(0), 0); }
 NVN(nvnMemoryPoolSetDebugLabel) { (void)c; }
 NVN(nvnMemoryPoolMap) { RET(HOST(NvnPool, A(0))->storage); }
 NVN(nvnMemoryPoolGetBufferAddress) { RET64(HOST(NvnPool, A(0))->storage); }  // GPU address == guest address
@@ -205,7 +202,7 @@ NVN(nvnBufferInitialize) {
     G(uint64_t, A(0), 8) = pool;
     G(uint64_t, A(0), 0x10) = off;
     G(uint64_t, A(0), 0x18) = G(uint64_t, A(1), 0x18);
-    G(uint64_t, A(0), 0x20) = next_debug_id++;
+    G(uint64_t, A(0), 0x20) = nvn_state->next_debug_id++;
     RET(1);
 }
 NVN(nvnBufferFinalize) { (void)c; }
@@ -313,7 +310,7 @@ NVN(nvnTextureBuilderGetStorageSize) { RET(builder_storage_size(A(0))); }
 NVN(nvnTextureBuilderGetStorageAlignment) { RET(is_linear(A(0)) ? 32 : 512); }
 
 static NvnTexture *texture_from_builder(uint64_t b) {
-    NvnTexture *t = calloc(1, sizeof *t);
+    NvnTexture *t = nvn_alloc_typed(1, sizeof *t, NVN_TEXTURE);
     t->target = G(uint32_t, b, 0xC);
     t->flags = G(uint32_t, b, 8);
     t->width = G(uint32_t, b, 0x10);
@@ -330,7 +327,7 @@ static NvnTexture *texture_from_builder(uint64_t b) {
     t->pool_offset = G(uint64_t, b, 0x40);
     t->addr = t->pool ? t->pool->storage + t->pool_offset : 0;
     builder_layout(b, &t->layout);
-    t->debug_id = next_debug_id++;
+    t->debug_id = nvn_state->next_debug_id++;
     return t;
 }
 
@@ -345,7 +342,7 @@ NVN(nvnTextureInitialize) {
 }
 NVN(nvnTextureFinalize) {
     NvnTexture *t = HOST(NvnTexture, A(0));
-    if (t) { backend_texture_destroyed(t); free(t); }
+    if (t) { backend_texture_destroyed(t); nvn_free(t); }
     SET_HOST(A(0), 0);
 }
 NVN(nvnTextureSetDebugLabel) {
@@ -456,13 +453,13 @@ NVN(nvnSamplerBuilderGetReductionFilter) { RET(SD->reduction); }
 NVN(nvnSamplerBuilderGetLodSnap) { RETF(0); }
 
 NVN(nvnSamplerInitialize) {
-    NvnSamplerDesc *d = malloc(sizeof *d);
+    NvnSamplerDesc *d = nvn_alloc_typed(1, sizeof *d, NVN_SAMPLER);
     *d = *(NvnSamplerDesc *)(AP(1) + 8);
     d->backend = NULL;
     SET_HOST(A(0), d);
     RET(1);
 }
-NVN(nvnSamplerFinalize) { free(HOST(NvnSamplerDesc, A(0))); SET_HOST(A(0), 0); }
+NVN(nvnSamplerFinalize) { nvn_free(HOST(NvnSamplerDesc, A(0))); SET_HOST(A(0), 0); }
 NVN(nvnSamplerSetDebugLabel) { (void)c; }
 #define SMP HOST(NvnSamplerDesc, A(0))
 NVN(nvnSamplerGetMinMagFilter) { *(uint32_t *)AP(1) = SMP->min_filter; *(uint32_t *)AP(2) = SMP->mag_filter; }
@@ -483,21 +480,24 @@ NVN(nvnSamplerGetDebugID) { RET64(A(0)); }
 // ================================================================== descriptor pools
 NvnDescPool *g_texture_pools[64], *g_sampler_pools[64];
 
-static NvnDescPool *desc_pool_init(uint64_t guest, uint64_t pool, uint64_t off, int count, size_t entry, NvnDescPool **reg) {
-    NvnDescPool *d = calloc(1, sizeof *d);
+static void desc_pool_init(uint64_t guest, uint64_t pool, uint64_t off, int count, bool sampler) {
+    NvnDescPool *d = nvn_alloc_typed(1, sizeof *d, sampler ? NVN_SAMPLER_POOL : NVN_TEXTURE_POOL);
     d->addr = HOST(NvnPool, pool)->storage + off;
     d->count = count;
-    d->entries = calloc(count, entry);
+    d->entries = nvn_alloc_typed(count, sampler ? sizeof(NvnSamplerDesc) : sizeof(NvnTexEntry),
+                                 sampler ? NVN_SAMPLER_ENTRIES : NVN_TEXTURE_ENTRIES);
     SET_HOST(guest, d);
     G(uint64_t, guest, 8) = pool;
     G(uint64_t, guest, 16) = off;
     G(uint32_t, guest, 24) = (uint32_t)count;
-    for (int i = 0; i < 64; i++) if (!reg[i]) { reg[i] = d; break; }
-    return d;
+    if (!nvn_tas_enabled()) {
+        NvnDescPool **reg = sampler ? g_sampler_pools : g_texture_pools;
+        for (int i = 0; i < 64; i++) if (!reg[i]) { reg[i] = d; break; }
+    }
 }
 
 NVN(nvnTexturePoolInitialize) {  // (pool, const NVNmemoryPool *, ptrdiff_t offset, int count)
-    desc_pool_init(A(0), A(1), A(2), (int)A(3), sizeof(NvnTexEntry), g_texture_pools);
+    desc_pool_init(A(0), A(1), A(2), (int)A(3), false);
     RET(1);
 }
 NVN(nvnTexturePoolFinalize) { (void)c; }
@@ -518,7 +518,7 @@ NVN(nvnTexturePoolRegisterTexture) { (void)c; register_texture(na_); }
 NVN(nvnTexturePoolRegisterImage) { (void)c; register_texture(na_); }
 
 NVN(nvnSamplerPoolInitialize) {
-    desc_pool_init(A(0), A(1), A(2), (int)A(3), sizeof(NvnSamplerDesc), g_sampler_pools);
+    desc_pool_init(A(0), A(1), A(2), (int)A(3), true);
     RET(1);
 }
 NVN(nvnSamplerPoolFinalize) { (void)c; }
@@ -542,8 +542,8 @@ NVN(nvnSamplerPoolRegisterSamplerBuilder) {
 }
 
 // ================================================================== programs
-NVN(nvnProgramInitialize) { SET_HOST(A(0), calloc(1, sizeof(NvnProgram))); RET(1); }
-NVN(nvnProgramFinalize) { free(HOST(NvnProgram, A(0))); SET_HOST(A(0), 0); }
+NVN(nvnProgramInitialize) { SET_HOST(A(0), nvn_alloc_typed(1, sizeof(NvnProgram), NVN_PROGRAM)); RET(1); }
+NVN(nvnProgramFinalize) { nvn_free(HOST(NvnProgram, A(0))); SET_HOST(A(0), 0); }
 NVN(nvnProgramSetDebugLabel) { (void)c; }
 NVN(nvnProgramSetSampleShading) { (void)c; }
 NVN(nvnProgramSetSubroutineLinkage) { RET(1); }
@@ -582,7 +582,7 @@ static void set_shaders(Cpu *c, NvnArgs *na_, int stride) {
         p->stages[stage].const_size = *(const uint32_t *)(control + 0x6FC);
         p->stage_mask |= 1u << stage;
     }
-    if ((p->stage_mask & 3) == 3) {
+    if (!nvn_tas_enabled() && (p->stage_mask & 3) == 3) {
         int i = atomic_load(&g_nprograms);
         if (i < PROGRAMS_MAX) { g_programs[i] = p; atomic_store(&g_nprograms, i + 1); }
     }
@@ -610,7 +610,7 @@ NVN(nvnWindowBuilderGetPresentInterval) { RET(G(uint32_t, A(0), 0x20)); }
 NVN(nvnWindowBuilderGetNumActiveTextures) { RET(G(uint32_t, A(0), 0x24)); }
 
 NVN(nvnWindowInitialize) {
-    NvnWindow *w = calloc(1, sizeof *w);
+    NvnWindow *w = nvn_alloc(1, sizeof *w);
     w->num = (int)G(uint32_t, A(1), 0x10);
     if (w->num > 8) w->num = 8;
     uint32_t arr = (uint32_t)G(uint64_t, A(1), 0x18);

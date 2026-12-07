@@ -41,7 +41,7 @@ runtime process and holds one connection for its lifetime.
 | 6 | Set live input | u16 button bits and four i16 sticks, all big-endian |
 | 7 | Export input movie | Empty |
 | 8 | Stop | Empty |
-| 9 | Save VM state | UTF-8 absolute directory path, up to 4096 bytes |
+| 9 | Save state | UTF-8 absolute path, up to 4096 bytes. Directory for VM, checkpoint file for native. |
 | 10 | Load VM state | UTF-8 absolute directory path, up to 4096 bytes |
 | 13 | Record from the current native replay checkpoint | Empty |
 
@@ -68,6 +68,16 @@ paused at a checkpoint with no pending command. The launcher resolves the path o
 host and acknowledges only after writing or restoring the slot. A new save requires
 an unused directory name. After a successful load, the frontend requests status again
 and fetches preview frames starting at frame number 0.
+
+Set `MHGU_TAS_NATIVE_STATE=1` and `MHGU_NO_AUDIO=1` to launch a
+continuation-enabled native runtime with savestates. The runtime reports
+`supportsSavestates: true` and handles command 9 on its paused controller.
+The checkpoint file contains the applied input history, staged input, inspector
+counters and last preview. The frontend keeps a copy of the working game save
+with the checkpoint. To load the state, launch a fresh process with
+`MHGU_TAS_LOAD_STATE` pointing to the file and a private copy of its game save
+in `MHGU_SAVE_DIR`. The runtime connects and pauses at the restored checkpoint
+with live controls.
 
 ## Replies
 
@@ -96,9 +106,10 @@ and monster part thresholds. These additions are optional for older runtimes.
 A preview starts with the presented frame number (u64), width (u32), and height (u32), in
 big-endian order, then a one-byte channel order (0 for RGBA, 1 for BGRA). The remaining
 payload is a packed four-byte-per-pixel image in top-to-bottom row order, up to 960 pixels
-wide. Continuous play samples previews at a target of 30 fps. Counted steps publish completed
-presentation frames.
-The frontend displays the latest frame it received, including during a pause.
+wide. During continuous play, the runtime targets 30 preview frames per second. Counted steps
+publish completed presentation frames. TAS Studio requests the latest preview at 60 Hz and
+polls the inspector every other tick. It displays the latest frame it received, including
+during a pause.
 
 ## Virtio socket transport
 

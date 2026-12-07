@@ -343,6 +343,72 @@ Close the window to finalize the movie after at least one frame interval. To rep
 and the same TAS settings. Each movie packet contains the buttons and stick positions applied
 for one frame interval, including intervals advanced with **N**.
 
+#### Native persistent savestates
+
+The experimental native path runs a single-player replay with silent audio. It supports both
+the Vulkan renderer and the null renderer. Build with TAS continuations in separate directories
+from your regular game build. The null-renderer build isolates CPU and scheduler testing.
+
+```bash
+make gen TAS_CONTINUATIONS=1 GEN=generated-native-state GAME=../MHGURecomp/build/data
+make -j2 TAS_CONTINUATIONS=1 NULL_GPU=1 GEN=generated-native-state \
+  O=obj-native-state B=build-native-state GAME=../MHGURecomp/build/data
+```
+
+Use `MHGU_TAS_SAVE_STATE=/path/to/arena.state` and `MHGU_TAS_SAVE_CHECKPOINT=1255` during an
+automatic replay to write a state at that checkpoint. To resume in a fresh process, set
+`MHGU_TAS_LOAD_STATE=/path/to/arena.state` and supply the same build, game dump, input script,
+TAS epoch and starting save. Both launches use `MHGU_NO_AUDIO=1`. Checkpoints before choosing a
+hunter can qualify. The runtime rejects checkpoints during shutdown, movie playback, save
+transactions, external multiplayer, software keyboard use, and video export. Each parked thread
+and live service also needs a restore path.
+
+The following runs one uninterrupted replay that writes a state and a second process that
+loads it. It compares every replay record after the saved checkpoint and the final save
+directories. The verifier gives each process its own copy of the starting save.
+
+```bash
+python3 tools/verify-native-savestate.py \
+  --executable build-native-state/mhgurecomp --game ../MHGURecomp/build/data \
+  --input-script run/input-script.bin --save run/full-save --checkpoint 1255
+```
+
+A successful verification removes its temporary directory by default. Add `--keep` to
+retain the state, traces and logs. On failure the verifier prints the temporary directory
+so you can inspect the logs and remove superseded checkpoint archives afterward.
+
+For the Vulkan version on macOS, reuse the continuation-enabled generated code and build the
+renderer in separate output directories.
+
+```bash
+make -j2 TAS_CONTINUATIONS=1 GEN=generated-native-state \
+  O=obj-native-graphics-state B=build-native-graphics-state \
+  build-native-graphics-state/mhgurecomp build-native-graphics-state/mhgugame.dylib
+
+python3 tools/verify-native-savestate.py --graphics \
+  --executable build-native-graphics-state/mhgurecomp --game ../MHGURecomp/build/data \
+  --input-script run/input-script.bin --save run/full-save --checkpoint 1300 --checkpoints 1450
+```
+
+The graphics verifier runs headless. It compares the GPU-owned texture contents at the saved
+checkpoint and each presented frame after it, including the first. It also compares the guest
+trace and the final save directories. Use
+`--checkpoint 156 --checkpoints 250` for a shorter title-menu test.
+
+The Vulkan savestate stores logical NVN bindings and the contents of live GPU-owned textures.
+Savestate replays check guest-backed textures at their first use in each GPU submission so
+their contents can be reconstructed from guest RAM. The restored renderer builds its other
+Vulkan caches on demand. Use the same
+physical device, driver, render size and settings when loading. Multisampled GPU-owned textures
+and queued video uploads make a checkpoint unsupported.
+
+To investigate the graphics data needed at a checkpoint, add
+`MHGU_TAS_GPU_AUDIT=156,1255` to a scripted TAS run with the Vulkan renderer. The
+log lists live GPU-owned textures and reports the bytes and time for direct
+readback of single-sample images. It reports multisampled images and pending video
+uploads separately. This diagnostic runs at the chosen checkpoints and produces
+readback hashes and measurements for the graphics savestate investigation.
+
 #### macOS TAS Studio
 
 Build the game normally, then launch the SwiftUI frontend from the repository root with
@@ -352,7 +418,7 @@ Xcode's Swift toolchain. TAS Studio requires macOS 13 or newer.
 swift run --package-path frontend/TASStudio TASStudio
 ```
 
-Choose **Native** or **VM** in the launcher. A native session can start a new recording
+Choose **Native**, **Native Savestates**, or **VM** in the launcher. A native session can start a new recording
 or replay an `MHGUTAS1` movie. Choose a game executable, its game data if stored elsewhere,
 and a starting save if needed. The launcher copies `save_0/system` and the optional
 `system_backup` into a temporary working directory for the session. Keep the original
@@ -363,6 +429,18 @@ blank to play the whole movie or enter `0` to pause before the first input. At a
 checkpoint, **Record from Here** enables live control and keeps the replayed portion as the
 prefix of the new recording. Export the result with **Export Movie**. A branched movie
 replays from the same starting save and TAS settings as the source movie.
+
+**Native Savestates** uses the Vulkan build compiled with `TAS_CONTINUATIONS=1` in
+`build-native-graphics-state`. Choose **New Recording**, **Replay Movie**, or **Load State**.
+The mode uses silent audio. Pause at a checkpoint and choose **Save State** to create a
+`.mhgu-state` folder containing the native checkpoint and a copy of the session's working
+game save. Choose the folder with **Load State** in the toolbar or the launcher. The
+frontend starts a fresh game process and opens it paused at the saved checkpoint.
+Continue with live controls. **Export Movie** includes the input prefix from before the
+checkpoint. Replay the exported movie with the original starting save.
+
+Use the same continuation-enabled build, game dump, renderer, and render settings to
+load a state. The native checkpoint restrictions above also apply in TAS Studio.
 
 Native replay waits for shader and pipeline builds needed by its draws and dispatches.
 For video export, build the native runtime with `make -j2 build/mhgurecomp build/mhgugame.dylib`

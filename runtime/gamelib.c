@@ -13,6 +13,7 @@
 #include "rt.h"
 
 static const GameLibTables *g_tables;
+static const GameLibResumeTables *g_resume_tables;
 
 bool gamelib_load(char *why, size_t why_size) {
     if (g_tables) return true;
@@ -32,10 +33,12 @@ bool gamelib_load(char *why, size_t why_size) {
     HMODULE h = LoadLibraryA(path);
     if (!h) { snprintf(why, why_size, "can't load %s (error %lu): run `make gen` and `make` first", path, GetLastError()); return false; }
     GameLibEntry entry = (GameLibEntry)(void *)GetProcAddress(h, GAMELIB_ENTRY);
+    GameLibResumeEntry resume = (GameLibResumeEntry)(void *)GetProcAddress(h, GAMELIB_RESUME_ENTRY);
 #else
     void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
     if (!h) { snprintf(why, why_size, "%s", dlerror()); return false; }
     GameLibEntry entry = (GameLibEntry)dlsym(h, GAMELIB_ENTRY);
+    GameLibResumeEntry resume = (GameLibResumeEntry)dlsym(h, GAMELIB_RESUME_ENTRY);
 #endif
     if (!entry) { snprintf(why, why_size, "%s: not game code", path); return false; }
     const GameLibTables *t = entry();
@@ -44,8 +47,10 @@ bool gamelib_load(char *why, size_t why_size) {
         return false;
     }
     g_tables = t;
+    if (resume) g_resume_tables = resume();
     LOG("[gamelib] %s (%u + %u functions)\n", path, *t->main_count, *t->sdk_count);
     return true;
 }
 
 const GameLibTables *gamelib_tables(void) { return g_tables; }
+const GameLibResumeTables *gamelib_resume_tables(void) { return g_resume_tables; }

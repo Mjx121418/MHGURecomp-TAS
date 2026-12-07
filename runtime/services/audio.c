@@ -10,6 +10,7 @@
 
 #include "../hle.h"
 #include "../ipc.h"
+#include "../nvn/state.h"
 #include "../tas/kernel.h"
 #include "../tas/video.h"
 
@@ -29,9 +30,10 @@ static void capture_until(uint64_t tick) {
     if (tas_video_enabled()) tas_video_audio_until(tick);
 }
 
+static uint32_t audio_ordinals[2];
+
 static uint64_t audio_source_id(bool renderer) {
-    static uint32_t renderers, outputs;
-    uint32_t *ordinal = renderer ? &renderers : &outputs;
+    uint32_t *ordinal = &audio_ordinals[renderer ? 0 : 1];
     if (*ordinal == UINT32_MAX) FATAL("TAS audio: source ID limit\n");
     return (renderer ? TAS_EVENT_AUDIO_RENDERER : TAS_EVENT_AUDIO_OUT) + ++*ordinal;
 }
@@ -333,8 +335,8 @@ static void dl_set(DelayLine *d, float ms) {
 static void dl_init(DelayLine *d, uint32_t sr, float ms_max) {
     d->sr = sr;
     d->max = (uint32_t)roundf(sr * ms_max);
-    free(d->buf);
-    d->buf = calloc(d->max + 1, sizeof(float));
+    nvn_free(d->buf);
+    d->buf = nvn_alloc(d->max + 1, sizeof(float));
     dl_set(d, ms_max);
 }
 static float dl_read(DelayLine *d) { return d->buf[d->cur]; }
@@ -507,8 +509,8 @@ static void dl3_set(DelayLine3d *d, float ms) {
 static void dl3_init(DelayLine3d *d, uint32_t sr, float ms_max) {
     d->sr = sr;
     d->max = (uint32_t)roundf(sr * ms_max);
-    free(d->buf);
-    d->buf = calloc(d->max + 1, sizeof(float));
+    nvn_free(d->buf);
+    d->buf = nvn_alloc(d->max + 1, sizeof(float));
     d->cur = d->last = 0;
     dl3_set(d, ms_max);
 }
@@ -1249,7 +1251,7 @@ static void update_mix(Renderer *r, const uint8_t *p, int id) {
     memcpy(&m->dest, p + 0x924, 4);
     memcpy(&m->dest_splitter, p + 0x928, 4);
     memcpy(m->vol, p + 0x24, sizeof m->vol);
-    if (!m->buf) m->buf = calloc(MIXBUF_MAX * r->sample_count, sizeof(float));
+    if (!m->buf) m->buf = nvn_alloc(MIXBUF_MAX * r->sample_count, sizeof(float));
     if (getenv("MHGU_AUDIO_LOG")) {
         LOG("[audren] mix %d used %u vol %.3f bufs %u dest %d:", id, m->used, m->volume, m->bufs, m->dest);
         for (int i = 0; i < MIXBUF_MAX * MIXBUF_MAX; i++)
@@ -1342,7 +1344,7 @@ static void request_update(Renderer *r, IpcReq *req, IpcResp *resp) {
     if (r->splitters && *(const uint32_t *)min == 0x48444E53) {  // 'SNDH': info count, data count, then SNDI / SNDD
         uint32_t ninfo = *(const uint32_t *)(min + 4), ndata = *(const uint32_t *)(min + 8);
         const uint8_t *q = min + 0x20, *end = ip + h[15];
-        if (!r->spl) r->spl = calloc(r->splitters, sizeof *r->spl);
+        if (!r->spl) r->spl = nvn_alloc(r->splitters, sizeof *r->spl);
         for (uint32_t i = 0; i < ninfo && q + 16 <= end; i++) {
             if (*(const uint32_t *)q != 0x49444E53) break;  // 'SNDI'
             int32_t id = *(const int32_t *)(q + 4);
@@ -1350,7 +1352,7 @@ static void request_update(Renderer *r, IpcReq *req, IpcResp *resp) {
             if (n > 256) n = 256;
             if (id >= 0 && (uint32_t)id < r->splitters) {
                 SplitInfo *s = &r->spl[id];
-                s->dest = realloc(s->dest, (n ? n : 1) * sizeof *s->dest);
+                s->dest = nvn_realloc(s->dest, (n ? n : 1) * sizeof *s->dest);
                 memcpy(s->dest, q + 16, n * 4);
                 s->ndest = n;
             }
@@ -1362,7 +1364,7 @@ static void request_update(Renderer *r, IpcReq *req, IpcResp *resp) {
             if (id < 0 || id > 65535) continue;
             if ((uint32_t)id >= r->nsdest) {
                 uint32_t nn = (uint32_t)id + 64;
-                r->sdest = realloc(r->sdest, nn * sizeof *r->sdest);
+                r->sdest = nvn_realloc(r->sdest, nn * sizeof *r->sdest);
                 memset(r->sdest + r->nsdest, 0, (nn - r->nsdest) * sizeof *r->sdest);
                 r->nsdest = nn;
             }
@@ -1421,7 +1423,7 @@ static void renderer_open_output(Renderer *r) {
         if (r->wav) wav_header(r->wav, 0);
     }
     if (tas_video_enabled()) {
-        r->capture = malloc(r->sample_count * 2 * sizeof(float));
+        r->capture = nvn_alloc(r->sample_count * 2, sizeof(float));
         if (!r->capture) FATAL("TAS video: could not allocate an audio renderer buffer\n");
         r->capture_tick = TAS_NEVER;
         return;
@@ -1464,7 +1466,7 @@ static uint32_t new_event_handle(void) {
     return r;
 }
 
-static void audio_device(Service *s, IpcReq *req, IpcResp *resp) {
+SERVICE_OBJECT("IAudioDevice", audio_device) {
     (void)s;
     switch (req->cmd) {
     case 0: case 6: {  // ListAudioDeviceName(Auto)
@@ -1494,7 +1496,7 @@ SERVICE("audren:u", audren_u) {
     (void)s;
     switch (req->cmd) {
     case 0: {  // OpenAudioRenderer(params, work size, aruid, pid, transfer mem, process)
-        Renderer *r = calloc(1, sizeof *r);
+        Renderer *r = nvn_alloc(1, sizeof *r);
         const uint32_t *p = (const uint32_t *)req->data;
         r->sample_rate = p[0]; r->sample_count = p[1]; r->mix_buffers = p[2]; r->submixes = p[3];
         r->voices = p[4]; r->sinks = p[5]; r->effects = p[6]; r->perf_frames = p[7];
@@ -1507,11 +1509,11 @@ SERVICE("audren:u", audren_u) {
         if (r->voices > 1024) r->voices = 1024;
         r->nmix = r->submixes + 1;
         pthread_mutex_init(&r->lock, NULL);
-        r->voice = calloc(r->voices, sizeof(Voice));
-        r->chres = calloc(r->voices, sizeof(ChanRes));
-        r->chst = calloc(r->voices, sizeof(ChanState));
-        r->mix = calloc(r->nmix, sizeof(Mix));
-        r->fx = calloc(r->effects ? r->effects : 1, sizeof(Effect));
+        r->voice = nvn_alloc(r->voices, sizeof(Voice));
+        r->chres = nvn_alloc(r->voices, sizeof(ChanRes));
+        r->chst = nvn_alloc(r->voices, sizeof(ChanState));
+        r->mix = nvn_alloc(r->nmix, sizeof(Mix));
+        r->fx = nvn_alloc(r->effects ? r->effects : 1, sizeof(Effect));
         renderer_open_output(r);
         r->event = kernel_create_event_pair(&r->event_w, &r->event_r);
         r->service = service_new("IAudioRenderer", audio_renderer, r);
@@ -1650,7 +1652,7 @@ static void audout_free(AudioOut *a) {
     if (a->wav) fclose(a->wav);
     a->service->state = NULL;
     pthread_mutex_destroy(&a->lock);
-    free(a);
+    nvn_free(a);
 }
 
 static void renderer_free(Renderer *r) {
@@ -1659,23 +1661,23 @@ static void renderer_free(Renderer *r) {
     else pthread_join(r->thread, NULL);
     if (r->stream) SDL_DestroyAudioStream(r->stream);
     if (r->wav) { wav_header(r->wav, r->wav_bytes); fclose(r->wav); }
-    for (uint32_t i = 0; i < r->nmix; i++) free(r->mix[i].buf);
-    if (r->spl) for (uint32_t i = 0; i < r->splitters; i++) free(r->spl[i].dest);
+    for (uint32_t i = 0; i < r->nmix; i++) nvn_free(r->mix[i].buf);
+    if (r->spl) for (uint32_t i = 0; i < r->splitters; i++) nvn_free(r->spl[i].dest);
     for (uint32_t i = 0; i < r->effects; i++) {
         Reverb *rv = &r->fx[i].rv;
         I3dl2 *i3 = &r->fx[i].i3;
-        free(rv->pre.buf); free(rv->fc.buf); free(i3->pre.buf); free(i3->fc.buf);
+        nvn_free(rv->pre.buf); nvn_free(rv->fc.buf); nvn_free(i3->pre.buf); nvn_free(i3->fc.buf);
         for (unsigned k = 0; k < 4; k++) {
-            free(rv->fdn[k].buf); free(rv->decay[k].dl.buf);
-            free(i3->fdn[k].buf); free(i3->decay1[k].dl.buf); free(i3->decay2[k].dl.buf);
+            nvn_free(rv->fdn[k].buf); nvn_free(rv->decay[k].dl.buf);
+            nvn_free(i3->fdn[k].buf); nvn_free(i3->decay1[k].dl.buf); nvn_free(i3->decay2[k].dl.buf);
         }
     }
-    free(r->voice); free(r->chres); free(r->chst); free(r->mix); free(r->fx);
-    free(r->spl); free(r->sdest);
-    free(r->capture);
+    nvn_free(r->voice); nvn_free(r->chres); nvn_free(r->chst); nvn_free(r->mix); nvn_free(r->fx);
+    nvn_free(r->spl); nvn_free(r->sdest);
+    nvn_free(r->capture);
     r->service->state = NULL;
     pthread_mutex_destroy(&r->lock);
-    free(r);
+    nvn_free(r);
 }
 
 static void renderer_close(Service *s) {
@@ -1876,6 +1878,92 @@ static void audio_out(Service *s, IpcReq *req, IpcResp *resp) {
     }
 }
 
+bool audio_checkpoint_ordinals(FILE *file, bool restore) {
+    if (restore) return fread(audio_ordinals, sizeof audio_ordinals, 1, file) == 1;
+    return fwrite(audio_ordinals, sizeof audio_ordinals, 1, file) == 1;
+}
+
+bool audio_checkpoint_service(const Service *s, uint32_t *address) {
+    if (s->handler == audio_renderer) {
+        const Renderer *r = s->state;
+        if (!nvn_allocation_valid(r, sizeof *r) || r->stream || r->wav || r->capture || r->quit || !r->clock.id ||
+            handle_get(r->event_r) != r->event || handle_get(r->event_w) != r->event) return false;
+    } else if (s->handler == audio_out) {
+        const AudioOut *a = s->state;
+        if (!nvn_allocation_valid(a, sizeof *a) || a->stream || a->wav || a->quit || !a->clock.id ||
+            handle_get(a->ev_r) != a->event || handle_get(a->ev_w) != a->event) return false;
+    } else return false;
+    *address = H2G(s->state);
+    return true;
+}
+
+static KEvent *restored_audio_event(uint32_t r, uint32_t w) {
+    KObject *event = handle_get(r);
+    return event && event->type == KOBJ_EVENT && handle_get(w) == event ? event : NULL;
+}
+
+static bool arena_array(const void *pointer, uint32_t count, size_t stride) {
+    return (!pointer && !count) || nvn_allocation_valid(pointer, (size_t)count * stride);
+}
+
+static bool renderer_state_valid(const Renderer *r) {
+    if (!nvn_allocation_valid(r, sizeof *r) || !r->sample_rate || !r->sample_count || r->sample_count > 4096 ||
+        r->nmix != r->submixes + 1 || r->voices > 1024 || r->state > 1 ||
+        r->stream || r->wav || r->capture || r->quit || !r->clock.id) return false;
+    if (!arena_array(r->voice, r->voices, sizeof *r->voice) || !arena_array(r->chres, r->voices, sizeof *r->chres) ||
+        !arena_array(r->chst, r->voices, sizeof *r->chst) || !arena_array(r->mix, r->nmix, sizeof *r->mix) ||
+        !arena_array(r->fx, r->effects, sizeof *r->fx) || !arena_array(r->sdest, r->nsdest, sizeof *r->sdest) ||
+        (r->spl && !arena_array(r->spl, r->splitters, sizeof *r->spl))) return false;
+    for (uint32_t i = 0; i < r->nmix; i++)
+        if (r->mix[i].buf && !nvn_allocation_valid(r->mix[i].buf, MIXBUF_MAX * r->sample_count * sizeof(float))) return false;
+    for (uint32_t i = 0; r->spl && i < r->splitters; i++)
+        if (!arena_array(r->spl[i].dest, r->spl[i].ndest, sizeof *r->spl[i].dest)) return false;
+    for (uint32_t i = 0; i < r->effects; i++) {
+        const Reverb *rv = &r->fx[i].rv;
+        const I3dl2 *i3 = &r->fx[i].i3;
+#define VALID_DELAY(d) (!(d).buf || nvn_allocation_valid((d).buf, ((size_t)(d).max + 1) * sizeof(float)))
+        if (!VALID_DELAY(rv->pre) || !VALID_DELAY(rv->fc) || !VALID_DELAY(i3->pre) || !VALID_DELAY(i3->fc)) return false;
+        for (unsigned j = 0; j < 4; j++)
+            if (!VALID_DELAY(rv->fdn[j]) || !VALID_DELAY(rv->decay[j].dl) || !VALID_DELAY(i3->fdn[j]) ||
+                !VALID_DELAY(i3->decay1[j].dl) || !VALID_DELAY(i3->decay2[j].dl)) return false;
+#undef VALID_DELAY
+    }
+    return true;
+}
+
+Service *audio_restore_service(const TasIpcServiceState *descriptor, uint32_t address) {
+    if (!memchr(descriptor->name, 0, sizeof descriptor->name)) return NULL;
+    Service *service;
+    if (!strcmp(descriptor->name, "IAudioRenderer")) {
+        Renderer *r = G2H(address);
+        if (!renderer_state_valid(r)) return NULL;
+        for (unsigned i = 0; i < 8; i++) if (g_rens[i] == r) return NULL;
+        r->event = restored_audio_event(r->event_r, r->event_w);
+        if (!r->event || !tas_kernel_attach_event_locked(r->clock.id, renderer_controlled_tick, r)) return NULL;
+        memset(&r->lock, 0, sizeof r->lock);
+        if (pthread_mutex_init(&r->lock, NULL)) return NULL;
+        r->service = service = service_new(descriptor->name, audio_renderer, r);
+        service->on_close = renderer_close;
+        audio_track(r, NULL);
+    } else if (!strcmp(descriptor->name, "IAudioOut")) {
+        AudioOut *a = G2H(address);
+        if (!nvn_allocation_valid(a, sizeof *a) || a->stream || a->wav || a->quit || !a->clock.id || !a->rate ||
+            (a->channels != 1 && a->channels != 2 && a->channels != 6) || a->state > 1 ||
+            a->queued < 0 || a->queued > 64 || a->released_n < 0 || a->released_n > 64 ||
+            (a->armed && !a->queued)) return NULL;
+        for (unsigned i = 0; i < 8; i++) if (g_outs[i] == a) return NULL;
+        a->event = restored_audio_event(a->ev_r, a->ev_w);
+        if (!a->event || (a->armed && !tas_kernel_attach_event_locked(a->clock.id, audout_controlled_tick, a))) return NULL;
+        memset(&a->lock, 0, sizeof a->lock);
+        if (pthread_mutex_init(&a->lock, NULL)) return NULL;
+        a->service = service = service_new(descriptor->name, audio_out, a);
+        service->on_close = audout_close;
+        audio_track(NULL, a);
+    } else return NULL;
+    service->refs = descriptor->refs;
+    return service;
+}
+
 SERVICE("audout:u", audout_u) {
     (void)s;
     switch (req->cmd) {
@@ -1887,7 +1975,7 @@ SERVICE("audout:u", audout_u) {
         break;
     }
     case 1: case 3: {  // OpenAudioOut(rate, channels, aruid, name) -> rate, channels, format, state + IAudioOut
-        AudioOut *a = calloc(1, sizeof *a);
+        AudioOut *a = nvn_alloc(1, sizeof *a);
         a->rate = IN(uint32_t, 0) ? IN(uint32_t, 0) : 48000;
         a->channels = IN(uint16_t, 4) ? IN(uint16_t, 4) : 2;
         if (a->channels != 1 && a->channels != 2 && a->channels != 6) a->channels = 2;

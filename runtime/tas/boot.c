@@ -5,37 +5,75 @@
 
 #include <SDL3/SDL.h>
 
+#include "../nvn/nvn.h"
 #include "boot.h"
 #include "control.h"
+#include "frame_trace.h"
 #include "input.h"
 #include "kernel.h"
 #include "remote.h"
+#include "savestate.h"
 #include "trace.h"
 #include "video.h"
 
 static struct {
-    void (*boot)(const char *);
+    void (*boot)(const char *, bool);
     const char *game_dir;
+    const char *test_memory_image;
+    const char *save_state, *load_state;
     uint64_t checkpoints;
+    uint64_t test_restart_at;
+    uint64_t save_at;
     uint32_t input_intervals;
     int64_t unix_epoch;
+    bool frontend_state;
 } probe = {.unix_epoch = TAS_DEFAULT_UNIX_EPOCH};
+
+static uint64_t checkpoint_count(const char *value, const char *name) {
+    errno = 0;
+    char *end;
+    uint64_t count = strtoull(value, &end, 10);
+    if (errno || *value < '0' || *value > '9' || *end || !count)
+        FATAL("%s must be a positive checkpoint count\n", name);
+    return count;
+}
 
 bool tas_boot_configure(void) {
     const char *script = getenv("MHGU_TAS_INPUT_SCRIPT");
     const char *record = getenv("MHGU_TAS_RECORD_INPUT");
     const char *value = getenv("MHGU_TAS_BOOT_CHECKPOINTS");
+    const char *restart = getenv("MHGU_TAS_TEST_RESTART_THREADS");
+    const char *frame_trace = getenv("MHGU_TAS_FRAME_TRACE");
+    probe.save_state = getenv("MHGU_TAS_SAVE_STATE");
+    probe.load_state = getenv("MHGU_TAS_LOAD_STATE");
+    const char *save_at = getenv("MHGU_TAS_SAVE_CHECKPOINT");
+    probe.test_memory_image = getenv("MHGU_TAS_TEST_MEMORY_IMAGE");
     const char *interactive_env = getenv("MHGU_TAS_INTERACTIVE");
     bool interactive = interactive_env && strcmp(interactive_env, "0");
     if (interactive && strcmp(interactive_env, "1")) FATAL("MHGU_TAS_INTERACTIVE must be 0 or 1\n");
     tas_video_configure(script && !interactive);
+    const char *frontend_state = getenv("MHGU_TAS_NATIVE_STATE");
+    if (frontend_state) {
+        if (strcmp(frontend_state, "1") || !interactive || !getenv("MHGU_TAS_FRONTEND_PORT") ||
+            getenv("MHGU_TAS_VM_VSOCK") || probe.save_state || frame_trace || record ||
+            (probe.load_state && (script || value)) || tas_video_enabled())
+            FATAL("MHGU_TAS_NATIVE_STATE=1 requires an interactive native frontend session\n");
+        probe.frontend_state = true;
+    }
     if (record) {
         if (!interactive || script)
             FATAL("MHGU_TAS_RECORD_INPUT requires MHGU_TAS_INTERACTIVE=1 with live input\n");
         tas_input_begin_recording(record);
     }
     if (script) probe.input_intervals = tas_input_load(script);
+    if (!!probe.save_state != !!save_at) FATAL("Use MHGU_TAS_SAVE_STATE and MHGU_TAS_SAVE_CHECKPOINT together\n");
+    if ((probe.save_state || probe.load_state) && !script && !probe.frontend_state)
+        FATAL("Native savestates require a replay script\n");
+    if (frame_trace && !script) FATAL("TAS frame traces require a replay script\n");
+    if (restart && !script) FATAL("TAS thread restart test requires a replay script\n");
+    if (probe.test_memory_image && !restart) FATAL("TAS memory image requires a thread restart checkpoint\n");
     if (!value && !script && !interactive) return false;
+    renderer_audit_configure(getenv("MHGU_TAS_GPU_AUDIT"));
     const char *epoch = getenv("MHGU_TAS_UNIX_EPOCH");
     if (epoch) {
         errno = 0;
@@ -47,18 +85,44 @@ bool tas_boot_configure(void) {
     }
     probe.checkpoints = script ? (uint64_t)probe.input_intervals + 1 : 0;
     if (value) {
-        errno = 0;
-        char *end;
-        uint64_t count = strtoull(value, &end, 10);
-        if (errno || *value < '0' || *value > '9' || *end || !count)
-            FATAL("MHGU_TAS_BOOT_CHECKPOINTS must be a positive checkpoint count\n");
+        uint64_t count = checkpoint_count(value, "MHGU_TAS_BOOT_CHECKPOINTS");
         if (script && count > probe.checkpoints)
             FATAL("TAS input: script supplies at most %" PRIu64 " checkpoints\n", probe.checkpoints);
         probe.checkpoints = count;
     }
+    if (restart) {
+#ifndef MHGU_NULL_BACKEND
+        FATAL("TAS thread restart test requires the null renderer\n");
+#endif
+        const char *silent = getenv("MHGU_NO_AUDIO");
+        if (interactive || !silent || strcmp(silent, "1") ||
+            getenv("MHGU_TAS_VM_VSOCK") || getenv("MHGU_TAS_FRONTEND_PORT"))
+            FATAL("TAS thread restart test requires a silent automatic native replay\n");
+        probe.test_restart_at = checkpoint_count(restart, "MHGU_TAS_TEST_RESTART_THREADS");
+        if (probe.test_restart_at >= probe.checkpoints)
+            FATAL("TAS thread restart test needs at least one further replay checkpoint\n");
+    }
+    if (probe.frontend_state || probe.save_state || probe.load_state || frame_trace) {
+#ifdef MHGU_NULL_BACKEND
+        if (frame_trace) FATAL("TAS frame traces require the Vulkan renderer\n");
+#endif
+        const char *silent = getenv("MHGU_NO_AUDIO");
+        if (!silent || strcmp(silent, "1")) FATAL("Native savestates and frame traces require MHGU_NO_AUDIO=1\n");
+        if (!probe.frontend_state && (interactive || tas_video_enabled() ||
+            getenv("MHGU_TAS_VM_VSOCK") || getenv("MHGU_TAS_FRONTEND_PORT")))
+            FATAL("Native savestates and frame traces require a silent automatic native replay\n");
+        if (save_at) {
+            probe.save_at = checkpoint_count(save_at, "MHGU_TAS_SAVE_CHECKPOINT");
+            if (probe.save_at >= probe.checkpoints) FATAL("Save before the last replay checkpoint\n");
+        }
+        if (frame_trace) tas_frame_trace_open(frame_trace);
+    }
     if (interactive) tas_control_enable(!script, probe.checkpoints ? probe.checkpoints : UINT64_MAX);
     return true;
 }
+
+bool tas_boot_native_state(void) { return probe.frontend_state || probe.save_state || probe.load_state; }
+bool tas_boot_frontend_state(void) { return probe.frontend_state; }
 
 bool tas_boot_live_input(void) {
     return tas_control_enabled() && !probe.input_intervals;
@@ -92,6 +156,14 @@ static uint64_t next_boundary(void) {
     }
 }
 
+static bool advance_interactive(uint64_t checkpoint, uint64_t tick, bool *live) {
+    InputPacket input;
+    tas_remote_checkpoint(checkpoint, tick);
+    if (!tas_control_advance(checkpoint, tick, &input, live)) return false;
+    if (*live) tas_input_latch_live(&input);
+    return true;
+}
+
 static void *run_probe(void *unused) {
     (void)unused;
     check(kernel_tas_enable(1), "enable scheduler");
@@ -105,25 +177,40 @@ static void *run_probe(void *unused) {
     bool interactive = tas_control_enabled();
     bool live = tas_boot_live_input();
     if (interactive) LOG("[tas] P pause/resume, N single-step\n");
-    probe.boot(probe.game_dir);
+    probe.boot(probe.game_dir, !probe.load_state);
     uint64_t limit = probe.checkpoints ? probe.checkpoints : UINT64_MAX;
     uint64_t checkpoint = 0;
     uint64_t tick;
-    for (;;) {
+    bool advance = true;
+    if (probe.load_state) {
+        if (!tas_load_state(probe.load_state, &checkpoint, &tick, limit))
+            FATAL("Native savestate restore failed\n");
+        if (probe.save_at && probe.save_at <= checkpoint) FATAL("Save after the loaded checkpoint\n");
+        renderer_audit_checkpoint(checkpoint);
+        if (trace_path) tas_trace_checkpoint(checkpoint, tick);
+        if (interactive) advance = advance_interactive(checkpoint, tick, &live);
+        else tas_input_select((uint32_t)(checkpoint - 1));
+    }
+    while (advance) {
+        if (tas_frame_trace_enabled()) tas_frame_trace_boundary(checkpoint);
         tick = next_boundary();
         checkpoint++;
         LOG("[tas] checkpoint %" PRIu64 " tick %" PRIu64 "\n", checkpoint, tick);
+        renderer_audit_checkpoint(checkpoint);
         if (trace_path) tas_trace_checkpoint(checkpoint, tick);
-        tas_remote_checkpoint(checkpoint, tick);
+        if (checkpoint == probe.save_at && !tas_save_state(probe.save_state, checkpoint))
+            FATAL("Native savestate capture failed\n");
+        if (checkpoint == probe.test_restart_at)
+            check(tas_kernel_test_restart_threads(probe.test_memory_image), "replace parked host threads");
         if (interactive) {
-            InputPacket input;
-            if (!tas_control_advance(checkpoint, tick, &input, &live)) break;
-            if (live) tas_input_latch_live(&input);
+            if (!advance_interactive(checkpoint, tick, &live)) break;
         } else if (checkpoint == limit) break;
         if (!live && probe.input_intervals) tas_input_select((uint32_t)(checkpoint - 1));
     }
+    if (getenv("MHGU_TAS_CONTINUATION_AUDIT")) tas_kernel_report_continuations();
     tas_input_finish_recording();
     if (tas_video_enabled()) tas_video_finish(tick);
+    tas_frame_trace_close();
     tas_input_report();
     if (trace_path) tas_trace_close(checkpoint);
     if (interactive) tas_control_finish();
@@ -133,7 +220,7 @@ static void *run_probe(void *unused) {
     return NULL;
 }
 
-void tas_boot_start(void (*boot)(const char *), const char *game_dir) {
+void tas_boot_start(void (*boot)(const char *, bool), const char *game_dir) {
     probe.boot = boot;
     probe.game_dir = game_dir;
     pthread_t thread;

@@ -90,3 +90,19 @@ HLE_FUNC("_ZN2nv18InitializeGraphicsEPvj", nv_initialize_graphics) { (void)c; }
 HLE_FUNC("_ZN2nv16FinalizeGraphicsEv", nv_finalize_graphics) { (void)c; }
 HLE_FUNC("_ZN2nv20SetGraphicsAllocatorEPFPvjjS0_EPFvS0_S0_EPFS0_S0_jS0_ES0_", nv_set_allocator) { (void)c; }
 HLE_FUNC("_ZN2nv28SetGraphicsDevtoolsAllocatorEPFPvjjS0_EPFvS0_S0_EPFS0_S0_jS0_ES0_", nv_set_dt_allocator) { (void)c; }
+
+bool vi_checkpoint_host(FILE *file, bool restore) {
+    uint32_t handles[3] = {vsync_r, vsync_w, g_native_window};
+    uint64_t count = g_vsync_count;
+    if (!restore)
+        return fwrite(handles, sizeof handles, 1, file) == 1 && fwrite(&count, sizeof count, 1, file) == 1;
+    if (fread(handles, sizeof handles, 1, file) != 1 || fread(&count, sizeof count, 1, file) != 1) return false;
+    vsync_r = handles[0];
+    vsync_w = handles[1];
+    g_native_window = handles[2];
+    g_vsync_count = count;
+    if (!vsync_r) return !vsync_w;
+    vsync_event = handle_get(vsync_r);
+    return vsync_event && vsync_event->type == KOBJ_EVENT && handle_get(vsync_w) == vsync_event &&
+           tas_kernel_attach_event_locked(TAS_EVENT_DISPLAY, vsync_deliver, vsync_event);
+}

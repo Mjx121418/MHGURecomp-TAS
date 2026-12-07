@@ -9,9 +9,10 @@
 #include "hle.h"
 #include "interp.h"
 #include "kernel.h"
+#include "nvn/state.h"
 
 typedef struct { const uint32_t *addrs; const GuestFn *fns; uint32_t count, lo, hi; } FnTable;
-static FnTable tables[2];
+static FnTable tables[2], resume_tables[2];
 
 // HLE functions live at fake addresses HLE_BASE + 16 * i
 #define MAX_HLE 8192
@@ -94,28 +95,80 @@ uint32_t guest_sym(const char *name) {
 }
 
 static uint32_t hle_next = HLE_HEAP;
+extern HostFn movie_lookup_checkpoint_stub(const char *name);
+
+bool hle_write_state(FILE *file) {
+    uint32_t header[2] = {(uint32_t)hle_count, hle_next};
+    if (fwrite(header, sizeof header, 1, file) != 1) return false;
+    for (int i = 0; i < hle_count; i++) {
+        size_t length = strlen(hle_slots[i].name);
+        if (length > 4095) return false;
+        uint32_t record[2] = {(uint32_t)length, hle_slots[i].fn != NULL};
+        if (fwrite(record, sizeof record, 1, file) != 1 ||
+            fwrite(hle_slots[i].name, 1, length, file) != length) return false;
+    }
+    return true;
+}
+
+bool hle_read_state(FILE *file) {
+    uint32_t header[2];
+    if (fread(header, sizeof header, 1, file) != 1 || header[0] < (uint32_t)hle_count ||
+        header[0] > MAX_HLE || header[1] < HLE_HEAP || header[1] > nvn_tas_heap_base() ||
+        (header[1] - HLE_HEAP) % 64) return false;
+    for (uint32_t i = 0; i < header[0]; i++) {
+        uint32_t record[2];
+        char name[4096];
+        if (fread(record, sizeof record, 1, file) != 1 || !record[0] || record[0] >= sizeof name ||
+            record[1] > 1 || fread(name, 1, record[0], file) != record[0] || memchr(name, 0, record[0])) return false;
+        name[record[0]] = 0;
+        if (i < (uint32_t)hle_count) {
+            if (strcmp(name, hle_slots[i].name) || (bool)record[1] != (hle_slots[i].fn != NULL)) return false;
+        } else {
+            HostFn fn = record[1] ? hle_lookup_impl(name) : NULL;
+            if (record[1] && !fn) fn = movie_lookup_checkpoint_stub(name);
+            if ((record[1] && !fn) || hle_register(name, fn) != HLE_BASE + 16u * i) {
+                LOG("[tas] cannot restore HLE slot %s\n", name);
+                return false;
+            }
+        }
+    }
+    hle_next = header[1];
+    return true;
+}
+
 uint32_t hle_alloc(uint32_t size) {
     static pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
     pthread_mutex_lock(&m);
     uint32_t a = hle_next;
-    hle_next += (size + 63) & ~63u;
-    if (hle_next > HLE_HEAP + HLE_HEAP_SIZE) FATAL("HLE heap exhausted\n");
+    uint32_t limit = nvn_tas_enabled() ? nvn_tas_heap_base() : HLE_HEAP + HLE_HEAP_SIZE;
+    uint64_t end = a + (((uint64_t)size + 63) & ~UINT64_C(63));
+    if (end > limit) FATAL("HLE heap exhausted\n");
+    hle_next = (uint32_t)end;
     pthread_mutex_unlock(&m);
     plat_commit(GUEST_BASE + a, size);
     memset(G2H(a), 0, size);
     return a;
 }
 
-void dispatch_init(void) {
-    const GameLibTables *g = gamelib_tables();
-    uint32_t nm = *g->main_count, ns = *g->sdk_count;
-    tables[0] = (FnTable){g->main_addrs, g->main_fns, nm, g->main_addrs[0], g->main_addrs[nm - 1]};
-    tables[1] = (FnTable){g->sdk_addrs, g->sdk_fns, ns, g->sdk_addrs[0], g->sdk_addrs[ns - 1]};
+static FnTable function_table(const uint32_t *addrs, const GuestFn *fns, uint32_t count) {
+    if (!count) return (FnTable){0};
+    return (FnTable){addrs, fns, count, addrs[0], addrs[count - 1]};
 }
 
-GuestFn dispatch_lookup(uint32_t addr) {
+void dispatch_init(void) {
+    const GameLibTables *g = gamelib_tables();
+    tables[0] = function_table(g->main_addrs, g->main_fns, *g->main_count);
+    tables[1] = function_table(g->sdk_addrs, g->sdk_fns, *g->sdk_count);
+    const GameLibResumeTables *resumes = gamelib_resume_tables();
+    if (resumes) {
+        resume_tables[0] = function_table(resumes->main.addrs, resumes->main.owners, *resumes->main.count);
+        resume_tables[1] = function_table(resumes->sdk.addrs, resumes->sdk.owners, *resumes->sdk.count);
+    }
+}
+
+static GuestFn lookup_address(const FnTable table[2], uint32_t addr) {
     for (int t = 0; t < 2; t++) {
-        FnTable *ft = &tables[t];
+        const FnTable *ft = &table[t];
         if (addr < ft->lo || addr > ft->hi) continue;
         uint32_t lo = 0, hi = ft->count;
         while (lo < hi) {
@@ -127,6 +180,9 @@ GuestFn dispatch_lookup(uint32_t addr) {
     }
     return NULL;
 }
+
+GuestFn dispatch_lookup(uint32_t addr) { return lookup_address(tables, addr); }
+GuestFn dispatch_resume_lookup(uint32_t addr) { return lookup_address(resume_tables, addr); }
 
 // ---- the original first words of hooked entries (rt.h)
 #define MAX_KEPT 512
@@ -271,7 +327,12 @@ static void trampoline(Cpu *c) {
     FATAL("no function at %x (lr=%x): not a hook trampoline\n", c->pc, c->r[14]);
 }
 
-static void interp_entry(Cpu *c) { interp_run(c); }
+static void interp_entry(Cpu *c) {
+    // The interpreter still keeps its return points on the native stack.
+    tas_continuation_push(0);
+    interp_run(c);
+    tas_continuation_pop();
+}
 
 // Small direct-mapped cache in front of the binary search
 #define DCACHE 4096
@@ -317,7 +378,10 @@ void guest_call(Cpu *c, uint32_t addr) {
     uint32_t lr = c->r[14];
     c->r[14] = 0;
     c->pc = addr;
+    // A callback can park while native HLE locals are live.
+    tas_continuation_push(0);
     rt_dispatch(c);
+    tas_continuation_pop();
     c->r[14] = lr;
 }
 

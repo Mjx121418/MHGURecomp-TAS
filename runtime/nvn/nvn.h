@@ -181,3 +181,7 @@ bool renderer_sync(void);                         // false if submitted work did
 uint64_t renderer_fence_seq(void);
 void renderer_wait_seq(uint64_t seq);
 void renderer_flush(void);
+bool renderer_prepare_checkpoint(void);
+bool renderer_checkpoint(FILE *file, bool restore);
+void renderer_audit_configure(const char *checkpoints);
+void renderer_audit_checkpoint(uint64_t checkpoint);
