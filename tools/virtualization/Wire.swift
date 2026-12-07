@@ -100,19 +100,30 @@ struct Packet: Sendable {
     static let load: UInt8 = 10
     static let snapshotReady: UInt8 = 11
     static let startingSave: UInt8 = 12
+    static let startingEpoch: UInt8 = 14
+    static let movieStart: UInt8 = 15
     static let stateReply: UInt8 = 0x82
     static let errorReply: UInt8 = 0x81
     static let ok = Packet(0x80)
 
     init(_ kind: UInt8, _ body: Data = Data()) { self.kind = kind; self.body = body }
 
+    static func setStartingEpoch(_ text: String) throws -> Packet {
+        guard let epoch = UInt64(text) else { throw LauncherError("Invalid initial TAS system time.") }
+        var value = epoch.bigEndian
+        return Packet(startingEpoch, withUnsafeBytes(of: &value) { Data($0) })
+    }
+
     static func startingSave(in path: String) throws -> Packet {
         guard path.hasPrefix("/") else {
             throw LauncherError("MHGU_TAS_VZ_SAVE_DIR must be the absolute path to the directory containing save_0.")
         }
-        let slot = URL(fileURLWithPath: path, isDirectory: true).appendingPathComponent("save_0", isDirectory: true)
+        let root = URL(fileURLWithPath: path, isDirectory: true)
+        let nested = root.appendingPathComponent("save_0", isDirectory: true)
+        let slot = FileManager.default.fileExists(atPath: nested.appendingPathComponent("system").path) ? nested : root
         func read(_ file: URL) throws -> Data {
             let limit = 16 << 20
+            let file = file.resolvingSymlinksInPath()
             let values = try file.resourceValues(forKeys: [.isRegularFileKey])
             guard values.isRegularFile == true else { throw LauncherError("Expected a regular file at \(file.path).") }
             let handle = try FileHandle(forReadingFrom: file)

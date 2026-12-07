@@ -9,10 +9,11 @@ private enum Command: UInt8 {
     case state = 1, frame, pause, resume, step, input, export, stop
     case saveState, loadState
     case recordFromHere = 13
+    case movieStart = 15
 }
 
 private enum Reply: UInt8 {
-    case ok = 0x80, error, state, frame, movie
+    case ok = 0x80, error, state, frame, movie, movieStart
 }
 
 /// A connected version 1 peer. Calls run serially on the frontend's I/O queue.
@@ -167,6 +168,20 @@ public final class TASConnection {
         }
         _ = try InputMovie.intervalCount(header: body.prefix(16), byteCount: UInt64(body.count))
         return body
+    }
+
+    package func movieStart() throws -> MovieStart? {
+        do {
+            let (kind, body) = try exchange(.movieStart)
+            if kind == .ok, body.isEmpty { return nil }
+            guard kind == .movieStart else {
+                throw ProtocolError.invalidMessage("Expected the VM's starting movie data.")
+            }
+            return try MovieStart(vmReply: body)
+        } catch ProtocolError.rejected(let message) where message == "Invalid command or payload length." ||
+                                                           message == "Unknown TAS frontend command." {
+            return nil
+        }
     }
 }
 

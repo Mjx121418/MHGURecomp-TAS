@@ -23,6 +23,7 @@ struct LaunchOptions {
         LaunchOptions.existingPath("../MHGURecomp/build/data")
     var nativeState: URL?
     var nativeSave = LaunchOptions.environmentPath("MHGU_SAVE_DIR")
+    var initialTime = ProcessInfo.processInfo.environment["MHGU_TAS_UNIX_EPOCH"] ?? "2000-01-01T00:00:00Z"
     var movie: URL?
     var replayFrames = ""
     var exportVideo = false
@@ -81,8 +82,6 @@ struct LauncherView: View {
                 case .native:
                     path("Game Executable", $options.executable)
                     path("Game Data", $options.gameData, selection: .directory, fallback: "Next to the game executable")
-                    path("Starting Save", $options.nativeSave, selection: .save, fallback: "Empty save")
-                        .help("Choose the folder containing save_0 or select save_0/system.")
                     if options.nativeAction == .replay {
                         path("Input Movie", $options.movie)
                         TextField(options.exportVideo ? "Replay Frames" : "Pause After Frames",
@@ -91,6 +90,7 @@ struct LauncherView: View {
                                   "Enter 0 to pause before applying any recorded input.")
                         Toggle("Export MP4", isOn: $options.exportVideo)
                     }
+                    nativeStartingOptions(replaying: options.nativeAction == .replay)
                 case .nativeState:
                     path("Game Executable", $options.stateExecutable)
                         .help("Choose the Vulkan build compiled with TAS_CONTINUATIONS=1.")
@@ -98,13 +98,12 @@ struct LauncherView: View {
                     if options.nativeStateAction == .restore {
                         path("State Folder", $options.nativeState, selection: .directory)
                     } else {
-                        path("Starting Save", $options.nativeSave, selection: .save, fallback: "Empty save")
-                            .help("Choose the folder containing save_0 or select save_0/system.")
                         if options.nativeStateAction == .replay {
                             path("Input Movie", $options.movie)
                             TextField("Pause After Frames", text: $options.replayFrames, prompt: Text("End of movie"))
                                 .help("Enter 0 to pause before applying any recorded input.")
                         }
+                        nativeStartingOptions(replaying: options.nativeStateAction == .replay)
                     }
                 case .vm:
                     path("VM Launcher", $options.helper)
@@ -113,7 +112,8 @@ struct LauncherView: View {
                         path("Runtime Image", $options.runtime)
                         path("Assets Image", $options.assets)
                         path("Starting Save", $options.vmSave, selection: .save, fallback: "Bundled or empty save")
-                            .help("Choose the folder containing save_0 or select save_0/system.")
+                            .help("Choose the save folder or select its system file.")
+                        initialTimeField
                     } else {
                         path("Snapshot", $options.snapshot, selection: .directory)
                     }
@@ -171,12 +171,39 @@ struct LauncherView: View {
         }
     }
 
+    private var initialTimeField: some View {
+        TextField("Initial Time (UTC)", text: $options.initialTime, prompt: Text("2000-01-01T00:00:00Z"))
+            .help("Enter a UTC date and time, such as 2000-01-01T00:00:00Z, or Unix seconds.")
+    }
+
+    @ViewBuilder
+    private func nativeStartingOptions(replaying: Bool) -> some View {
+        if replaying, let movie = options.movie, (try? InputMovie.hasStartingData(at: movie)) == true {
+            LabeledContent("Starting Save and Time", value: "From movie")
+        } else {
+            path("Starting Save", $options.nativeSave, selection: .save, fallback: "Empty save")
+                .help("Choose the save folder or select its system file.")
+            initialTimeField
+        }
+    }
+
+    private func initialEpoch() throws -> Int64 {
+        let text = options.initialTime.trimmingCharacters(in: .whitespacesAndNewlines)
+        let epoch = text.isEmpty ? MovieStart.defaultEpoch :
+            Int64(text) ?? ISO8601DateFormatter().date(from: text).flatMap { Int64(exactly: $0.timeIntervalSince1970) }
+        guard let epoch, (0...MovieStart.maxEpoch).contains(epoch) else {
+            throw ProtocolError.invalidMessage("Enter an initial UTC time such as 2000-01-01T00:00:00Z or nonnegative Unix seconds.")
+        }
+        return epoch
+    }
+
     private func launch() {
         do {
             var environment = ProcessInfo.processInfo.environment
             for key in ["MHGU_TAS_INPUT_SCRIPT", "MHGU_TAS_RECORD_INPUT", "MHGU_TAS_BOOT_CHECKPOINTS",
                         "MHGU_TAS_VIDEO", "MHGU_TAS_NATIVE_STATE", "MHGU_TAS_LOAD_STATE", "MHGU_TAS_SAVE_STATE",
-                        "MHGU_TAS_SAVE_CHECKPOINT", "MHGU_TAS_FRAME_TRACE"] {
+                        "MHGU_TAS_SAVE_CHECKPOINT", "MHGU_TAS_FRAME_TRACE", "MHGU_TAS_UNIX_EPOCH",
+                        "MHGU_TAS_VZ_UNIX_EPOCH"] {
                 environment.removeValue(forKey: key)
             }
             switch options.backend {
@@ -192,11 +219,15 @@ struct LauncherView: View {
                         return
                     }
                 }
-                environment["MHGU_SAVE_DIR"] = try startingSave(options.nativeSave)
                 let replay = states ? options.nativeStateAction == .replay : options.nativeAction == .replay
+                let inputMovie = replay ? try require(options.movie, "an input movie") : nil
+                let embedded = try inputMovie.map(InputMovie.hasStartingData) ?? false
+                if !embedded {
+                    environment["MHGU_SAVE_DIR"] = try startingSave(options.nativeSave)
+                    environment["MHGU_TAS_UNIX_EPOCH"] = String(try initialEpoch())
+                }
                 var video: VideoOutput?
-                if replay {
-                    let movie = try require(options.movie, "an input movie")
+                if let movie = inputMovie {
                     let count = try InputMovie.intervalCount(at: movie)
                     let text = options.replayFrames.trimmingCharacters(in: .whitespacesAndNewlines)
                     guard let frames = text.isEmpty ? count : UInt32(text), frames <= count else {
@@ -232,6 +263,8 @@ struct LauncherView: View {
                     environment["MHGU_TAS_VZ_RUNTIME"] = try require(options.runtime, "the VM runtime image").path
                     environment["MHGU_TAS_VZ_ASSETS"] = try require(options.assets, "the VM assets image").path
                     environment["MHGU_TAS_VZ_SAVE_DIR"] = try startingSave(options.vmSave)
+                    let epoch = try initialEpoch()
+                    if epoch != MovieStart.defaultEpoch { environment["MHGU_TAS_VZ_UNIX_EPOCH"] = String(epoch) }
                     environment.removeValue(forKey: "MHGU_TAS_VZ_LOAD")
                 }
                 model.launch(helper, environment: environment)
@@ -260,15 +293,16 @@ struct LauncherView: View {
 
     private func startingSave(_ directory: URL?) throws -> String? {
         guard var directory else { return nil }
-        if directory.lastPathComponent == "system", directory.deletingLastPathComponent().lastPathComponent == "save_0" {
+        if ["system", "system_backup"].contains(directory.lastPathComponent) {
             directory.deleteLastPathComponent()
         }
-        if directory.lastPathComponent == "save_0" { directory.deleteLastPathComponent() }
-        let system = directory.appendingPathComponent("save_0/system")
-        guard (try? system.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else {
-            throw ProtocolError.invalidMessage("Choose the starting save folder containing save_0/system.")
+        for file in ["save_0/system", "system"] {
+            let system = directory.appendingPathComponent(file).resolvingSymlinksInPath()
+            if (try? system.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true {
+                return directory.path
+            }
         }
-        return directory.path
+        throw ProtocolError.invalidMessage("Choose the starting save folder or its system file.")
     }
 
     private struct SnapshotFiles: Decodable {

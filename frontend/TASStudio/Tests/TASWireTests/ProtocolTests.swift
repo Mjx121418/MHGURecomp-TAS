@@ -238,10 +238,12 @@ final class ProtocolTests: XCTestCase {
               let startingSave = environment["MHGU_STUDIO_TEST_SAVE"] else {
             throw XCTSkip("Set MHGU_STUDIO_TEST_GAME and MHGU_STUDIO_TEST_SAVE to exercise the frontend launcher.")
         }
-        let save = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try FileManager.default.copyItem(at: URL(fileURLWithPath: startingSave), to: save)
-        defer { try? FileManager.default.removeItem(at: save) }
-        environment["MHGU_SAVE_DIR"] = save.path
+        let work = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: work, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: work) }
+        let origin = try MovieStart(epoch: 1_700_000_000, saveRoot: URL(fileURLWithPath: startingSave))
+        environment["MHGU_SAVE_DIR"] = startingSave
+        environment["MHGU_TAS_UNIX_EPOCH"] = String(origin.epoch)
         environment["MHGU_TAS_BOOT_CHECKPOINTS"] = "200"
         environment.removeValue(forKey: "MHGU_TAS_INPUT_SCRIPT")
         environment.removeValue(forKey: "MHGU_TAS_RECORD_INPUT")
@@ -253,7 +255,7 @@ final class ProtocolTests: XCTestCase {
         var preview: PreviewFrame?
         var errorMessage: String?
         var exitStatus: Int32?
-        driver.start(executable: URL(fileURLWithPath: executable), environment: environment) { event in
+        driver.start(executable: URL(fileURLWithPath: executable), environment: environment, isolateSave: true) { event in
             switch event {
             case let .state(next): state = next
             case let .frame(next): preview = next
@@ -291,13 +293,16 @@ final class ProtocolTests: XCTestCase {
             XCTAssertEqual(frame.pixels.count, frame.width * frame.height * 4)
         }
 
-        var movie: Data?
-        driver.send { client in
-            let data = try client.exportMovie()
-            DispatchQueue.main.async { movie = data }
-        }
-        try await waitFor("the frontend movie export") { movie != nil }
-        let data = try XCTUnwrap(movie)
+        let movie = work.appendingPathComponent("recorded.bin")
+        var embedded: Bool?
+        driver.exportMovie(to: movie) { embedded = $0 }
+        try await waitFor("the frontend movie export") { embedded != nil }
+        XCTAssertEqual(embedded, true)
+        let replay = try InputMovie.prepareReplay(at: movie, in: work)
+        XCTAssertEqual(replay.start?.epoch, origin.epoch)
+        XCTAssertEqual(replay.start?.system, origin.system)
+        XCTAssertEqual(replay.start?.backup, origin.backup)
+        let data = try Data(contentsOf: replay.input)
         XCTAssertEqual(data.count, 16 + 3 * 24)
         XCTAssertEqual(Array(data[16..<24]), [2, 0, 0, 0, 0, 0, 0, 0])
 
@@ -320,12 +325,17 @@ final class ProtocolTests: XCTestCase {
         defer { try? files.removeItem(at: scratch) }
         let movie = try Data(contentsOf: URL(fileURLWithPath: moviePath))
         let checkpoint: UInt64 = 156
+        let rendered = environment["MHGU_STUDIO_TEST_RENDERER"] == "1"
         let prefixBytes = 16 + Int(checkpoint - 1) * 24
         XCTAssertGreaterThanOrEqual(movie.count, prefixBytes)
-        environment["MHGU_SAVE_DIR"] = startingSave
+        let origin = try MovieStart(epoch: 1_700_000_000, saveRoot: URL(fileURLWithPath: startingSave))
+        let wrapped = scratch.appendingPathComponent("starting-movie.bin")
+        try InputMovie.wrap(movie, start: origin).write(to: wrapped)
+        environment["MHGU_SAVE_DIR"] = scratch.appendingPathComponent("missing-save").path
+        environment["MHGU_TAS_UNIX_EPOCH"] = "0"
         environment["MHGU_NO_AUDIO"] = "1"
         environment["MHGU_TAS_NATIVE_STATE"] = "1"
-        environment["MHGU_TAS_INPUT_SCRIPT"] = moviePath
+        environment["MHGU_TAS_INPUT_SCRIPT"] = wrapped.path
         environment["MHGU_TAS_BOOT_CHECKPOINTS"] = String(checkpoint)
 
         let driver = LocalSession()
@@ -369,19 +379,21 @@ final class ProtocolTests: XCTestCase {
         start()
         try await waitFor("checkpoint 1") { state?.canUseSavestates == true && state?.checkpoint == 1 }
         driver.send { try $0.step(UInt32(checkpoint - 1)) }
-        try await waitFor("the title checkpoint and preview") {
-            state?.canUseSavestates == true && state?.checkpoint == checkpoint && frame != nil
+        try await waitFor("the title checkpoint") {
+            state?.canUseSavestates == true && state?.checkpoint == checkpoint && (!rendered || frame != nil)
         }
         let applied = state?.inspection?.appliedInput?.sticks
         let slot = try await save("title.mhgu-state")
+        let checkpointBackup = slot.directory.appendingPathComponent("save/save_0/system_backup")
+        if files.fileExists(atPath: checkpointBackup.path) { try files.removeItem(at: checkpointBackup) }
         let savedFrame = frame
         driver.stop()
         try await waitFor("the first process to exit") { exit != nil }
         XCTAssertEqual(exit, 0)
 
         start(slot)
-        try await waitFor("the restored checkpoint and preview") {
-            state?.canUseSavestates == true && state?.checkpoint == checkpoint && frame != nil
+        try await waitFor("the restored checkpoint") {
+            state?.canUseSavestates == true && state?.checkpoint == checkpoint && (!rendered || frame != nil)
         }
         XCTAssertEqual(state?.live, true)
         XCTAssertEqual(state?.inspection?.appliedInput?.sticks, applied)
@@ -391,13 +403,16 @@ final class ProtocolTests: XCTestCase {
         try await waitFor("four frames of live recording") {
             state?.canUseSavestates == true && state?.checkpoint == checkpoint + 4
         }
-        var continued: Data?
-        driver.send { client in
-            let exported = try client.exportMovie()
-            DispatchQueue.main.async { continued = exported }
-        }
-        try await waitFor("an export with the saved movie prefix") { continued != nil }
-        let exported = try XCTUnwrap(continued)
+        let continued = scratch.appendingPathComponent("continued.bin")
+        var embedded: Bool?
+        driver.exportMovie(to: continued) { embedded = $0 }
+        try await waitFor("an export with the saved movie prefix") { embedded != nil }
+        XCTAssertEqual(embedded, true)
+        let unpacked = try InputMovie.prepareReplay(at: continued, in: scratch)
+        let exported = try Data(contentsOf: unpacked.input)
+        XCTAssertEqual(unpacked.start?.epoch, origin.epoch)
+        XCTAssertEqual(unpacked.start?.system, origin.system)
+        XCTAssertEqual(unpacked.start?.backup, origin.backup)
         XCTAssertEqual(exported.count, prefixBytes + 4 * 24)
         XCTAssertEqual(exported.dropFirst(16).prefix(prefixBytes - 16), movie.dropFirst(16).prefix(prefixBytes - 16))
         driver.stop()

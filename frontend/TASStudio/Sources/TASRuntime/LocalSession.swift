@@ -20,6 +20,7 @@ package final class LocalSession {
     private var lastFrame: UInt64 = 0
     private var pollStateNext = true
     private var workingSaveDirectory: URL?
+    private var movieStart: MovieStart?
     private var startReplay = false
     private var nativeSavestates = false
     private var pendingVideo: PendingVideo?
@@ -49,23 +50,35 @@ package final class LocalSession {
                     let save = work.appendingPathComponent("save", isDirectory: true)
                     if let nativeState {
                         try files.copyItem(at: nativeState.save, to: save)
+                        movieStart = nativeState.movieStart
                         environment["MHGU_TAS_LOAD_STATE"] = nativeState.checkpoint.path
                         environment.removeValue(forKey: "MHGU_TAS_INPUT_SCRIPT")
                         environment.removeValue(forKey: "MHGU_TAS_BOOT_CHECKPOINTS")
                         environment.removeValue(forKey: "MHGU_TAS_REPLAY_TRACE")
                     } else {
-                        let slot = save.appendingPathComponent("save_0", isDirectory: true)
-                        try files.createDirectory(at: slot, withIntermediateDirectories: true)
-                        if let source = environment["MHGU_SAVE_DIR"] {
-                            let sourceSlot = URL(fileURLWithPath: source, isDirectory: true).appendingPathComponent("save_0")
-                            let system = sourceSlot.appendingPathComponent("system").resolvingSymlinksInPath()
-                            try files.copyItem(at: system, to: slot.appendingPathComponent("system"))
-                            let backup = sourceSlot.appendingPathComponent("system_backup").resolvingSymlinksInPath()
-                            if files.fileExists(atPath: backup.path) {
-                                try files.copyItem(at: backup, to: slot.appendingPathComponent("system_backup"))
-                            }
+                        var embedded: MovieStart?
+                        if let sourceMovie = environment["MHGU_TAS_INPUT_SCRIPT"] {
+                            let replay = try InputMovie.prepareReplay(at: URL(fileURLWithPath: sourceMovie), in: work)
+                            environment["MHGU_TAS_INPUT_SCRIPT"] = replay.input.path
+                            embedded = replay.start
                         }
+                        let start: MovieStart
+                        if let embedded { start = embedded }
+                        else {
+                            let epoch: Int64
+                            if let value = environment["MHGU_TAS_UNIX_EPOCH"] {
+                                guard let seconds = Int64(value) else {
+                                    throw ProtocolError.invalidMessage("Invalid initial TAS system time.")
+                                }
+                                epoch = seconds
+                            } else { epoch = MovieStart.defaultEpoch }
+                            let source = environment["MHGU_SAVE_DIR"].map { URL(fileURLWithPath: $0, isDirectory: true) }
+                            start = try MovieStart(epoch: epoch, saveRoot: source)
+                        }
+                        try start.writeSave(to: save)
+                        movieStart = start
                     }
+                    if let movieStart { environment["MHGU_TAS_UNIX_EPOCH"] = String(movieStart.epoch) }
                     environment["MHGU_SAVE_DIR"] = save.path
                 }
                 child.terminationHandler = { [weak self] child in
@@ -151,6 +164,21 @@ package final class LocalSession {
         }
     }
 
+    package func exportMovie(to url: URL, completion: @escaping (Bool) -> Void) {
+        queue.async { [self] in
+            guard let connection else { return }
+            do {
+                let input = try connection.exportMovie()
+                let start = try movieStart ?? connection.movieStart()
+                let movie = try start.map { try InputMovie.wrap(input, start: $0) } ?? input
+                try movie.write(to: url, options: .atomic)
+                DispatchQueue.main.async { completion(start != nil) }
+            } catch {
+                emit(.error(error.localizedDescription))
+            }
+        }
+    }
+
     package func transferState(at url: URL, loading: Bool,
                                completion: @escaping (Result<SessionState?, Error>) -> Void) {
         queue.async { [self] in
@@ -166,7 +194,7 @@ package final class LocalSession {
                         throw ProtocolError.invalidMessage("Native states require an isolated working save.")
                     }
                     let save = workingSaveDirectory.appendingPathComponent("save", isDirectory: true)
-                    try NativeStateSlot.write(to: url, from: save, connection: connection)
+                    try NativeStateSlot.write(to: url, from: save, movieStart: movieStart, connection: connection)
                 } else {
                     try connection.saveState(to: url)
                 }
@@ -282,6 +310,7 @@ package final class LocalSession {
     }
 
     private func removeWorkingSave() {
+        movieStart = nil
         if let workingSaveDirectory {
             try? FileManager.default.removeItem(at: workingSaveDirectory)
             self.workingSaveDirectory = nil

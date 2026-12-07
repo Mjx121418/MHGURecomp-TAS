@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import TASWire
 import XCTest
 @testable import TASStudio
 
@@ -30,7 +31,7 @@ final class StudioAcceptanceTests: XCTestCase {
                               styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
         window.contentView = content
         window.orderFront(nil)
-        model.launch(URL(fileURLWithPath: executable), environment: environment)
+        model.launch(URL(fileURLWithPath: executable), environment: environment, isolateSave: true)
         defer {
             model.stop()
             window.orderOut(nil)
@@ -68,10 +69,12 @@ final class StudioAcceptanceTests: XCTestCase {
         }
         XCTAssertEqual(model.session?.inspection?.index, 4)
         XCTAssertEqual(model.session?.buttons, 1)
-        let movie = work.appendingPathComponent("input-script.bin")
+        let movie = work.appendingPathComponent("recording.bin")
         model.exportMovie(to: movie)
         try await waitFor("the exported movie") { FileManager.default.fileExists(atPath: movie.path) }
-        let data = try Data(contentsOf: movie)
+        let replay = try InputMovie.prepareReplay(at: movie, in: work)
+        XCTAssertNotNil(replay.start)
+        let data = try Data(contentsOf: replay.input)
         XCTAssertEqual(data.prefix(8), Data("MHGUTAS1".utf8))
         XCTAssertEqual(data.count, 16 + 3 * 24)
         XCTAssertEqual(Array(data[16..<24]), [1, 0, 0, 0, 0, 0, 0, 0])

@@ -189,22 +189,38 @@ private final class Guest {
         }.value
     }
 
-    func waitForListener(startingSave: Packet? = nil) async throws {
+    func waitForListener(startingSave: Packet? = nil, startingEpoch: Packet? = nil) async throws {
         let clock = ContinuousClock()
         let deadline = clock.now.advanced(by: .seconds(90))
+        var epoch = startingEpoch
         while true {
             var connected = false
             do {
                 let connection = try await connect()
                 connected = true
+                if let request = epoch {
+                    let reply = try await exchange(request, over: connection)
+                    if reply.kind == Packet.errorReply {
+                        let message = String(decoding: reply.body, as: UTF8.self)
+                        if message.hasPrefix("The first guest request") {
+                            throw LauncherError("Rebuild the VM runtime image to select the initial time.")
+                        }
+                        throw LauncherError(message)
+                    }
+                    guard reply.kind == Packet.ok.kind, reply.body.isEmpty else {
+                        throw LauncherError("Unexpected reply to the initial time.")
+                    }
+                    epoch = nil
+                    continue
+                }
                 let reply = try await exchange(startingSave ?? Packet(Packet.status), over: connection)
                 if reply.kind == Packet.errorReply { throw LauncherError(String(decoding: reply.body, as: UTF8.self)) }
                 let expected = startingSave == nil ? Packet.stateReply : Packet.ok.kind
                 guard reply.kind == expected else { throw LauncherError("Unexpected TAS guest startup reply.") }
                 return
             } catch {
-                if connected, startingSave != nil {
-                    throw LauncherError("Starting save import failed. \(error.localizedDescription)")
+                if connected, startingSave != nil || epoch != nil {
+                    throw LauncherError("VM startup options failed. \(error.localizedDescription)")
                 }
                 guard vm.state == .running, clock.now < deadline else { throw error }
                 try await Task.sleep(nanoseconds: 200_000_000)
@@ -319,7 +335,7 @@ private final class Session {
                     guard guest.vm.state == .running else { throw error }
                     reply = .error(error)
                 }
-            case 1...Packet.stop:
+            case 1...Packet.stop, Packet.movieStart:
                 reply = try await guest.exchange(request)
             default:
                 reply = .error(LauncherError("Unknown TAS frontend command."))
@@ -348,10 +364,11 @@ struct VMHost {
                 guest = try await Session.restore(from: URL(fileURLWithPath: path, isDirectory: true), images: images)
             } else {
                 let startingSave = try environment["MHGU_TAS_VZ_SAVE_DIR"].map { try Packet.startingSave(in: $0) }
+                let startingEpoch = try environment["MHGU_TAS_VZ_UNIX_EPOCH"].map(Packet.setStartingEpoch)
                 guest = try Guest(machine: Machine(environment: environment), images: images)
                 do {
                     try await guest.vm.start()
-                    try await guest.waitForListener(startingSave: startingSave)
+                    try await guest.waitForListener(startingSave: startingSave, startingEpoch: startingEpoch)
                 } catch {
                     try? await guest.stop()
                     throw error

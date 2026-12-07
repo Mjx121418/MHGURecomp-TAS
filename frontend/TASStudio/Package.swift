@@ -4,7 +4,8 @@ import PackageDescription
 // The wire library and its fixtures can also be built in a Linux guest.
 var products: [Product] = [.library(name: "TASWire", targets: ["TASWire"])]
 var targets: [Target] = [
-    .target(name: "TASWire"),
+    .systemLibrary(name: "CZlib", pkgConfig: "zlib", providers: [.apt(["zlib1g-dev"])]),
+    .target(name: "TASWire", dependencies: ["CZlib"]),
     .target(name: "TASRuntime", dependencies: ["TASWire"]),
     .testTarget(name: "TASWireTests", dependencies: ["TASWire", "TASRuntime"])
 ]

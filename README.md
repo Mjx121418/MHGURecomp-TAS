@@ -419,11 +419,16 @@ Xcode's Swift toolchain. TAS Studio requires macOS 13 or newer.
 swift run --package-path frontend/TASStudio TASStudio
 ```
 
-Choose **Native**, **Native Savestates**, or **VM** in the launcher. A native session can start a new recording
-or replay an `MHGUTAS1` movie. Choose a game executable, its game data if stored elsewhere,
-and a starting save if needed. The launcher copies `save_0/system` and the optional
-`system_backup` into a temporary working directory for the session. Keep the original
-starting save alongside exported movies for later replay.
+Choose **Native**, **Native Savestates**, or **VM** in the launcher. For a fresh session,
+set **Initial Time (UTC)** using a date and time such as `2000-01-01T00:00:00Z` or Unix seconds.
+Choose the **Starting Save** folder or its `system` file. The starting save includes the
+optional `system_backup`. Native sessions use a private working copy of the save.
+
+**Export Movie** creates an `MHGUTAS2` movie with the boot time, compressed starting save,
+and input stream. Native **Replay Movie** uses the embedded starting data automatically,
+including for MP4 export. For legacy `MHGUTAS1` movies, choose the starting save and time
+used by the recording. Pass legacy input streams to `MHGU_TAS_INPUT_SCRIPT` for direct
+runtime launches.
 
 For a native replay, **Pause After Frames** counts recorded input intervals. Leave it
 blank to play the whole movie or enter `0` to pause before the first input. At a paused
@@ -438,8 +443,9 @@ Pause at a checkpoint and choose **Save State** to create a
 game save. Choose the folder with **Load State** in the toolbar or the launcher. The
 frontend starts a fresh game process and opens it paused at the saved checkpoint.
 Resume to hear audio from the next mixer block. Counted Step is silent. **Export Movie**
-includes the input prefix from before the checkpoint. Replay the exported movie with the
-original starting save.
+includes the input prefix and the starting data retained by the state. States created
+before movie starting data was recorded can export legacy inputs for replay with the
+original starting save and time.
 
 Use the same continuation-enabled build, game dump, renderer, and render settings to
 load a state. The native checkpoint restrictions above also apply in TAS Studio.
@@ -461,7 +467,8 @@ inspector. Click or drag in either stick pad to set its position. Enter a raw va
 from -32767 to 32767 in an X or Y field and press Return for precise adjustment.
 Use the toolbar to pause, resume, or step a specified number of frames. **P**
 toggles pause and **N** advances one frame. While paused, **Export Movie** saves the inputs
-applied since launch as an `MHGUTAS1` movie.
+applied since launch. Direct native launches export legacy `MHGUTAS1` inputs when
+the session has no captured boot data.
 
 The [frontend protocol](docs/TAS-FRONTEND-PROTOCOL.md) carries controller commands,
 checkpoint values, preview frames, and input movies over a loopback connection.
@@ -535,6 +542,9 @@ swift run --package-path frontend/TASStudio TASStudio "$launcher"
 
 To select a regular game save for a fresh boot, point `MHGU_TAS_VZ_SAVE_DIR` to
 the directory containing `save_0/system` and, if available, `save_0/system_backup`.
+Set `MHGU_TAS_VZ_UNIX_EPOCH` to select the initial time from the command line.
+Rebuild the VM runtime image and VM launcher to use the initial time setting and
+self-contained movie export. New VM snapshots retain the original boot data.
 Reuse the same runtime image when switching saves.
 
 ```sh

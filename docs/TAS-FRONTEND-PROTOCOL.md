@@ -44,6 +44,7 @@ runtime process and holds one connection for its lifetime.
 | 9 | Save state | UTF-8 absolute path, up to 4096 bytes. Directory for VM, checkpoint file for native. |
 | 10 | Load VM state | UTF-8 absolute directory path, up to 4096 bytes |
 | 13 | Record from the current native replay checkpoint | Empty |
+| 15 | Read boot data for a VM movie | Empty |
 
 Input uses Switch Npad bits 0–15 and the stick order left X, left Y, right X, right Y.
 Stick values span -32767 to 32767 with Y up. The latest packet becomes eligible at a
@@ -89,6 +90,18 @@ audio deadline. Counted Step is silent. Set `MHGU_NO_AUDIO=1` to mute playback.
 | 130 | JSON session status and checkpoint inspection values. |
 | 131 | Preview frame. |
 | 132 | Binary MHGUTAS1 input movie. |
+| 133 | VM movie boot data. Initial UTC epoch as a u64 and file sizes as two u32s, all big-endian. The original `system` and `system_backup` bytes follow in that order. A zero size means the file was absent. |
+
+TAS Studio packages the input stream with the initial time and save on export.
+`MHGUTAS2` files start with the eight-byte magic and two little-endian u32 section
+lengths. The starting data section comes first, followed by the complete
+`MHGUTAS1` input stream. The starting data starts with `MHGUINI1`, a little-endian
+u64 epoch, and little-endian u32 sizes of `system` and `system_backup`. A u32 flag
+and four bytes follow. With flag 0 those bytes are zero and the zlib-compressed
+payload contains the two files in order. With flag 1 the files match outside
+offsets `0x14` through `0x17`, the four bytes give the backup's entry key and the
+compressed payload stores one copy of `system`. Zero sizes represent absent
+files. An entirely empty save has no compressed payload.
 
 Status includes the controller mode, current checkpoint, optional checkpoint limit (0 for
 unlimited), pending command flag, live-input flag, export availability, selected buttons
@@ -119,13 +132,17 @@ The Apple Virtualization launcher handles the usual frontend handshake on
 loopback and forwards one framed request per guest connection. The guest closes
 the connection after its reply and keeps the listener open across restores.
 
-On a fresh boot, the guest waits for the first host request before starting the
-game. A status request starts with the bundled or empty save. If
+On a fresh boot, the guest waits for the host before starting the game. The
+launcher can first send guest-only request 14 with the initial epoch as a
+big-endian u64. After acknowledgement, the launcher starts the guest with a
+status request for the bundled or empty save. If
 `MHGU_TAS_VZ_SAVE_DIR` is set, the launcher instead sends guest-only request 12.
 Its body is the big-endian u32 length of `system`, followed by its bytes and the
 bytes of `system_backup` if present. Each file is limited to 16 MiB. The guest
 acknowledges after installing the files in a private directory in guest RAM.
-The snapshot carries that directory on restore.
+The guest captures the initial files before the game can write to them and
+returns them on request 15. VM snapshots carry this initial data and the
+current working save.
 
 During Resume and counted steps, the VM waits for shader and pipeline builds
 needed by each draw or compute dispatch. Counted steps also wait for their

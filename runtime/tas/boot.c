@@ -79,9 +79,8 @@ bool tas_boot_configure(void) {
         errno = 0;
         char *end;
         uintmax_t seconds = strtoumax(epoch, &end, 10);
-        if (errno || *epoch < '0' || *epoch > '9' || *end || seconds > TAS_MAX_UNIX_EPOCH)
+        if (errno || *epoch < '0' || *epoch > '9' || *end || !tas_boot_set_unix_epoch(seconds))
             FATAL("MHGU_TAS_UNIX_EPOCH must be Unix seconds in [0, %" PRId64 "]\n", TAS_MAX_UNIX_EPOCH);
-        probe.unix_epoch = (int64_t)seconds;
     }
     probe.checkpoints = script ? (uint64_t)probe.input_intervals + 1 : 0;
     if (value) {
@@ -122,6 +121,14 @@ bool tas_boot_configure(void) {
 }
 
 bool tas_boot_native_state(void) { return probe.frontend_state || probe.save_state || probe.load_state; }
+
+bool tas_boot_set_unix_epoch(uint64_t epoch) {
+    if (epoch > TAS_MAX_UNIX_EPOCH) return false;
+    probe.unix_epoch = (int64_t)epoch;
+    return true;
+}
+
+uint64_t tas_boot_unix_epoch(void) { return (uint64_t)probe.unix_epoch; }
 bool tas_boot_frontend_state(void) { return probe.frontend_state; }
 
 bool tas_boot_live_input(void) {
