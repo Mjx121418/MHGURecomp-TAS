@@ -90,6 +90,8 @@ IMGUIFLAGS := -std=gnu++17 -O2 -g -DCIMGUI_NO_EXPORT -I$(IMGUI) -I$(IMGUI)/imgui
 # (vendored VulkanMemoryAllocator fallback: -I on a missing dir is ignored, so MSYS2 builds
 # with the system vulkan-memory-allocator package are unaffected)
 RTFLAGS  := -O2 -g -fno-strict-aliasing -Wall -Wno-unused-function -Iruntime -Ithird_party/vk_mem_alloc -I$(IMGUI) $(OSFLAGS)
+# VMLA and VMLS round the product before accumulating.
+INTERP_FPFLAGS := -ffp-contract=off
 # NULL_GPU=1: no renderer (runtime/nvn/backend_null.c: the game runs, nothing is drawn)
 ifeq ($(NULL_GPU),1)
 RTFLAGS  += -DMHGU_NULL_BACKEND
@@ -117,7 +119,7 @@ $(O)/rt/gamelib.o: $(O)/gamelib.id
 $(O)/rt/gamelib.o: RTFLAGS += -DGAMELIB_ID='"$(GAMELIB_ID)"'
 
 # Native states contain same-build device layouts and guest code addresses.
-TAS_STATE_ID := $(shell (cat $(RT_SRC) $(RT_HDRS); echo '$(PLATFORM) $(shell uname -m) $(RTFLAGS)') | sha256sum | cut -c1-16)
+TAS_STATE_ID := $(shell (cat $(RT_SRC) $(RT_HDRS); echo '$(PLATFORM) $(shell uname -m) $(RTFLAGS) $(INTERP_FPFLAGS)') | sha256sum | cut -c1-16)
 $(O)/tas-state.id: FORCE
 	@mkdir -p $(O); [ "$$(cat $@ 2>/dev/null)" = '$(TAS_STATE_ID)' ] || echo '$(TAS_STATE_ID)' > $@
 $(O)/rt/tas/savestate.o: $(O)/tas-state.id
@@ -126,6 +128,9 @@ $(O)/rt/tas/savestate.o: RTFLAGS += -DTAS_STATE_BUILD='"$(TAS_STATE_ID)"'
 $(O)/rt/%.o: runtime/%.c $(RT_HDRS)
 	@mkdir -p $(dir $@)
 	$(CC) $(RTFLAGS) -c $< -o $@
+
+$(O)/rt/interp.o: Makefile
+$(O)/rt/interp.o: RTFLAGS += $(INTERP_FPFLAGS)
 
 $(O)/rt/forge_imgui.o: runtime/forge_imgui_thunks.inc $(IMGUI)/cimgui.h
 $(O)/rt/forge_imgui.o: RTFLAGS += -DCIMGUI_NO_EXPORT -Wno-unused-variable
