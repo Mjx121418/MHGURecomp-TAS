@@ -42,15 +42,11 @@ struct StudioView: View {
                 .help("Pause or resume (P)")
 
                 HStack(spacing: 6) {
-                    TextField("Frames", value: $model.frameCount, format: .number.grouping(.never))
-                        .modifier(EndEditingOnSubmit())
-                        .labelsHidden()
-                        .multilineTextAlignment(.trailing)
-                        .monospacedDigit()
+                    let count = Binding(get: { Int(model.selectedFrameCount) }, set: { model.frameCount = UInt32($0) })
+                    IntegerField(label: "Number of frames to step", value: count, limits: 1...Int(model.frameCountLimit))
                         .frame(width: 52)
-                        .accessibilityLabel("Number of frames to step")
-                        .help("Return applies the frame count. Escape leaves the field.")
-                    Button { model.step(model.frameCount) } label: {
+                        .accessibilityHint("Leaving the field applies the frame count. Blank becomes one frame.")
+                    Button { model.step(model.selectedFrameCount) } label: {
                         Label("Step", systemImage: "forward.frame")
                     }
                     .help("Advance the selected number of frames. N advances one frame.")
@@ -160,15 +156,5 @@ struct StudioView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         }
-    }
-}
-
-struct EndEditingOnSubmit: ViewModifier {
-    @FocusState private var editing: Bool
-
-    func body(content: Content) -> some View {
-        content
-            .focused($editing)
-            .onSubmit { editing = false }
     }
 }

@@ -4,15 +4,22 @@ import SwiftUI
 @MainActor
 final class StudioDelegate: NSObject, NSApplicationDelegate {
     let model = StudioModel()
-    private var keyboard: Any?
+    private var inputMonitor: Any?
     private var padTimer: Timer?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
-        keyboard = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp]) { [weak self] event in
+        let inputEvents: NSEvent.EventTypeMask = [.keyDown, .keyUp, .leftMouseDown, .rightMouseDown, .otherMouseDown]
+        inputMonitor = NSEvent.addLocalMonitorForEvents(matching: inputEvents) { [weak self] event in
             let handled = MainActor.assumeIsolated {
-                self?.model.handleKey(event) == true
+                switch event.type {
+                case .keyDown, .keyUp:
+                    return self?.model.handleKey(event) == true
+                default:
+                    self?.model.handleMouseDown(event)
+                    return false
+                }
             }
             return handled ? nil : event
         }
@@ -34,7 +41,7 @@ final class StudioDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        if let keyboard { NSEvent.removeMonitor(keyboard) }
+        if let inputMonitor { NSEvent.removeMonitor(inputMonitor) }
         padTimer?.invalidate()
     }
 }

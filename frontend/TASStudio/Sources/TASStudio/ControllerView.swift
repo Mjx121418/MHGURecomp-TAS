@@ -25,10 +25,6 @@ struct ControllerView: View {
             let prompt = model.session?.inspection?.keyboard
             SoftwareKeyboardView(model: model, prompt: prompt)
                 .id([model.stateLoadCount, UInt64(prompt?.id ?? 0)])
-
-            Text("Click buttons to press or release them. Drag a stick or type X/Y and press Return. WASD moves the left stick. J/K/U/I are A/B/X/Y.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
         }
         .padding(14)
         .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
@@ -60,18 +56,21 @@ struct ControllerView: View {
     }
 
     private func key(_ button: PadButton) -> some View {
-        let pressed = Binding(get: { model.latchedButtons & button.bit != 0 },
+        let pressed = Binding(get: { model.displayedButtons & button.bit != 0 },
                               set: { model.setButton(button, pressed: $0) })
-        let held = model.input.buttons & button.bit != 0
+        let held = model.session?.live == true && model.input.buttons & button.bit != 0
         return Toggle(button.label, isOn: pressed)
             .toggleStyle(ControllerButtonStyle(width: button == .lStick || button == .rStick ? 44 : 40,
                                                height: buttonHeight, held: held))
     }
 
     private func stick(_ label: String, firstAxis: Int) -> some View {
-        VStack(spacing: 4) {
+        let axes = model.displayedStickValues
+        let hardware = model.physicalStickValues
+        let physical = model.session?.live == true ? (x: hardware[firstAxis], y: hardware[firstAxis + 1]) : nil
+        return VStack(spacing: 4) {
             Text(label).font(.callout.weight(.medium))
-            StickPad(label: label, x: model.stickValues[firstAxis], y: model.stickValues[firstAxis + 1]) { x, y in
+            StickPad(label: label, x: axes[firstAxis], y: axes[firstAxis + 1], physical: physical) { x, y in
                 model.setStick(startingAt: firstAxis, x: x, y: y)
             }
             axisEditor("X", stick: label, index: firstAxis)
@@ -80,21 +79,16 @@ struct ControllerView: View {
     }
 
     private func axisEditor(_ axis: String, stick: String, index: Int) -> some View {
-        let value = Binding(get: { model.stickValues[index] },
+        let value = Binding(get: { model.displayedStickValues[index] },
                             set: { model.setStickAxis(index, value: $0) })
         let limit = StudioModel.stickLimit
         return HStack(spacing: 4) {
             Text(axis)
                 .font(.caption.monospaced())
                 .accessibilityHidden(true)
-            TextField(axis, value: value, format: .number.grouping(.never))
-                .modifier(EndEditingOnSubmit())
-                .labelsHidden()
-                .multilineTextAlignment(.trailing)
-                .monospacedDigit()
+            IntegerField(label: "\(stick) \(axis) raw value", value: value, limits: -limit...limit)
                 .frame(width: 56)
-                .accessibilityLabel("\(stick) \(axis) raw value")
-                .help("Return applies the stick value. Escape leaves the field.")
+                .accessibilityHint("Leaving the field applies a value from -32767 to 32767. Blank and minus become zero.")
             Stepper("Adjust \(stick) \(axis) by one", value: value, in: -limit...limit)
                 .labelsHidden()
         }
@@ -194,6 +188,7 @@ private struct StickPad: View {
     let label: String
     let x: Int
     let y: Int
+    let physical: (x: Int, y: Int)?
     let onChange: (Int, Int) -> Void
 
     private let size: CGFloat = 96
@@ -201,6 +196,7 @@ private struct StickPad: View {
 
     var body: some View {
         let limit = CGFloat(StudioModel.stickLimit)
+        let position = "X \(x), Y \(y)"
         ZStack {
             Rectangle()
                 .fill(Color.secondary.opacity(0.08))
@@ -213,6 +209,12 @@ private struct StickPad: View {
                 .fill(Color.accentColor)
                 .frame(width: 9, height: 9)
                 .offset(x: CGFloat(x) / limit * radius, y: -CGFloat(y) / limit * radius)
+            if let physical {
+                Circle()
+                    .fill(Color(red: 0.43, green: 0.74, blue: 1))
+                    .frame(width: 6, height: 6)
+                    .offset(x: CGFloat(physical.x) / limit * radius, y: -CGFloat(physical.y) / limit * radius)
+            }
         }
         .frame(width: size, height: size)
         .contentShape(Rectangle())
@@ -223,7 +225,7 @@ private struct StickPad: View {
         })
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("\(label) pad")
-        .accessibilityValue("X \(x), Y \(y)")
+        .accessibilityValue(physical.map { "\(position). Keyboard and gamepad X \($0.x), Y \($0.y)." } ?? position)
     }
 
     private func rawAxis(_ fraction: CGFloat) -> Int {

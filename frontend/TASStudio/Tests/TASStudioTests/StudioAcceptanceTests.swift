@@ -97,5 +97,48 @@ final class StudioAcceptanceTests: XCTestCase {
         model.stop()
         try await waitFor("clean shutdown") { !model.active }
         XCTAssertFalse(model.hasError)
+
+        var replayInput = data
+        let secondPacket = 16 + 24
+        let secondSticks: [Int32] = [8_192, -4_096, 0, 16_384]
+        replayInput[secondPacket] = UInt8(PadButton.b.bit)
+        replayInput.replaceSubrange((secondPacket + 8)..<(secondPacket + 24),
+                                    with: secondSticks.map(\.littleEndian).withUnsafeBytes { Data($0) })
+        let replayMovie = work.appendingPathComponent("replay.bin")
+        try InputMovie.wrap(replayInput, start: XCTUnwrap(replay.start)).write(to: replayMovie)
+        environment["MHGU_TAS_INPUT_SCRIPT"] = replayMovie.path
+        environment["MHGU_TAS_BOOT_CHECKPOINTS"] = "4"
+        model.launch(URL(fileURLWithPath: executable), environment: environment, isolateSave: true)
+        try await waitFor("the start of replay") { model.session?.canAdvance == true }
+        XCTAssertEqual(model.displayedButtons, 0)
+        XCTAssertEqual(model.displayedStickValues, [0, 0, 0, 0])
+
+        model.step(1)
+        try await waitFor("the replayed A press") {
+            model.session?.mode == .paused && model.session?.checkpoint == 2
+        }
+        XCTAssertEqual(model.displayedButtons, PadButton.a.bit)
+        XCTAssertEqual(model.displayedStickValues, [-16_384, 16_383, 32_767, -32_767])
+        XCTAssertEqual(model.latchedButtons, 0)
+        model.step(1)
+        try await waitFor("the replayed B press") {
+            model.session?.mode == .paused && model.session?.checkpoint == 3
+        }
+        XCTAssertEqual(model.displayedButtons, PadButton.b.bit)
+        XCTAssertEqual(model.displayedStickValues, secondSticks.map(Int.init))
+
+        model.recordFromHere()
+        try await waitFor("live control after replay") { model.session?.live == true && !model.transferringState }
+        XCTAssertEqual(model.displayedButtons, 0)
+        XCTAssertEqual(model.displayedStickValues, [0, 0, 0, 0])
+        model.setButton(.x, pressed: true)
+        model.setStickAxis(0, value: 4_096)
+        XCTAssertEqual(model.displayedButtons, PadButton.x.bit)
+        XCTAssertEqual(model.displayedStickValues, [4_096, 0, 0, 0])
+        try await waitFor("the new live input") {
+            model.session?.buttons == PadButton.x.bit && model.session?.sticks == [4_096, 0, 0, 0]
+        }
+        model.stop()
+        try await waitFor("the branched session to exit") { !model.active }
     }
 }

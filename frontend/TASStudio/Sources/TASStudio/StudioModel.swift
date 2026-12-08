@@ -30,6 +30,7 @@ final class StudioModel: ObservableObject {
     @Published private(set) var input = ControllerInput()
     @Published private(set) var latchedButtons: UInt16 = 0
     @Published private(set) var stickValues = [0, 0, 0, 0]
+    @Published private(set) var physicalStickValues = [0, 0, 0, 0]
     @Published var message: String?
     @Published var hasError = false
     @Published var frameCount: UInt32 = 1
@@ -44,11 +45,27 @@ final class StudioModel: ObservableObject {
     private var awaitingNativeState: NativeStateSlot?
 
     var canUseSavestates: Bool { session?.canUseSavestates == true && !transferringState }
+    var frameCountLimit: UInt32 {
+        guard let session, session.limit != 0 else { return .max }
+        return max(1, UInt32(clamping: session.limit - min(session.checkpoint, session.limit)))
+    }
+    var selectedFrameCount: UInt32 { min(frameCount, frameCountLimit) }
 
     var canUseSoftwareKeyboard: Bool {
         guard !transferringState, let session, session.live, !session.pending,
               session.inspection?.keyboard != nil else { return false }
         return session.mode == .paused || session.mode == .running
+    }
+
+    var displayedButtons: UInt16 {
+        if let session, !session.live { return session.inspection?.appliedInput?.buttons ?? 0 }
+        return latchedButtons
+    }
+
+    var displayedStickValues: [Int] {
+        guard let session, !session.live else { return stickValues }
+        guard let sticks = session.inspection?.appliedInput?.sticks, sticks.count == 4 else { return [0, 0, 0, 0] }
+        return sticks.map(Int.init)
     }
 
     func openInitialPath() {
@@ -82,6 +99,7 @@ final class StudioModel: ObservableObject {
         keys.removeAll()
         latchedButtons = 0
         stickValues = [0, 0, 0, 0]
+        physicalStickValues = [0, 0, 0, 0]
         pad = ControllerInput()
         input = ControllerInput()
         lastSent = input
@@ -250,6 +268,7 @@ final class StudioModel: ObservableObject {
         guard state.sticks.count == 4 else { return }
         keys.removeAll()
         pad = ControllerInput()
+        physicalStickValues = [0, 0, 0, 0]
         latchedButtons = state.buttons
         stickValues = state.sticks.map(Int.init)
         input = ControllerInput(buttons: state.buttons, sticks: state.sticks)
@@ -305,6 +324,34 @@ final class StudioModel: ObservableObject {
         updateInput()
     }
 
+    func handleMouseDown(_ event: NSEvent) {
+        guard NSApp.modalWindow == nil, let window = event.window, window.sheetParent == nil,
+              let editor = window.firstResponder as? NSTextView, editor.isFieldEditor else { return }
+
+        // AppKit may place the shared field editor inside a clip view within the text box.
+        let control: NSView? = editor.delegate as? NSControl
+        let field = control ?? sequence(first: editor as NSView, next: { $0.superview })
+            .first(where: { $0 is NSControl }) ?? editor
+        let location = field.convert(event.locationInWindow, from: nil)
+        guard !field.visibleRect.contains(location) else { return }
+
+        // Let AppKit transfer the field editor directly when the user clicks another editable field.
+        if event.type == .leftMouseDown, let content = window.contentView {
+            let root = content.superview ?? content
+            let point = root.superview?.convert(event.locationInWindow, from: nil) ?? event.locationInWindow
+            if let hit = root.hitTest(point),
+               sequence(first: hit, next: { $0.superview }).contains(where: {
+                   guard let target = $0 as? NSTextField else { return false }
+                   return target.isEnabled && target.isEditable
+               }) { return }
+        }
+        endFieldEditing(in: window)
+    }
+
+    private func endFieldEditing(in window: NSWindow) {
+        if !window.makeFirstResponder(nil) { window.endEditing(for: nil) }
+    }
+
     func handleKey(_ event: NSEvent) -> Bool {
         let code = event.keyCode
         let down = event.type == .keyDown
@@ -317,7 +364,7 @@ final class StudioModel: ObservableObject {
         if let window = event.window, let editor = window.firstResponder as? NSTextView {
             // Let the input method handle Escape while composing text.
             guard down, code == 53, !event.isARepeat, editor.isFieldEditor, !editor.hasMarkedText() else { return false }
-            if !window.makeFirstResponder(nil) { window.endEditing(for: nil) }
+            endFieldEditing(in: window)
             return true
         }
         guard active else { return false }
@@ -367,8 +414,11 @@ final class StudioModel: ObservableObject {
         let strength = (keys.contains(56) ? 0.5 : 1.0) * (dx != 0 && dy != 0 ? 0.707106 : 1)
         let keyboard = [dx * strength, dy * strength, 0, 0]
         let limit = Double(Self.stickLimit)
+        let gamepad = pad.sticks.map { Double($0) / limit }
+        let physical = (0..<4).map { Int(Self.axis(gamepad[$0] + keyboard[$0])) }
+        if physicalStickValues != physical { physicalStickValues = physical }
         let sticks = (0..<4).map { i in
-            Self.axis(Double(stickValues[i]) / limit + Double(pad.sticks[i]) / limit + keyboard[i])
+            Self.axis(Double(stickValues[i]) / limit + gamepad[i] + keyboard[i])
         }
         let packet = ControllerInput(buttons: buttons, sticks: sticks)
         if input != packet { input = packet }

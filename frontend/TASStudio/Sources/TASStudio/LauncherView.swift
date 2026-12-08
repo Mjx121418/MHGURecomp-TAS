@@ -86,8 +86,8 @@ struct LauncherView: View {
                         path("Input Movie", $options.movie)
                         TextField(options.exportVideo ? "Replay Frames" : "Pause After Frames",
                                   text: $options.replayFrames, prompt: Text("End of movie"))
-                            .help(options.exportVideo ? "Leave blank to export the entire movie." :
-                                  "Enter 0 to pause before applying any recorded input.")
+                            .accessibilityHint(options.exportVideo ? "Leave blank to export the entire movie." :
+                                               "Enter 0 to pause before applying any recorded input.")
                         Toggle("Export MP4", isOn: $options.exportVideo)
                     }
                     nativeStartingOptions(replaying: options.nativeAction == .replay)
@@ -101,7 +101,7 @@ struct LauncherView: View {
                         if options.nativeStateAction == .replay {
                             path("Input Movie", $options.movie)
                             TextField("Pause After Frames", text: $options.replayFrames, prompt: Text("End of movie"))
-                                .help("Enter 0 to pause before applying any recorded input.")
+                                .accessibilityHint("Enter 0 to pause before applying any recorded input.")
                         }
                         nativeStartingOptions(replaying: options.nativeStateAction == .replay)
                     }
@@ -173,7 +173,7 @@ struct LauncherView: View {
 
     private var initialTimeField: some View {
         TextField("Initial Time (UTC)", text: $options.initialTime, prompt: Text("2000-01-01T00:00:00Z"))
-            .help("Enter a UTC date and time, such as 2000-01-01T00:00:00Z, or Unix seconds.")
+            .accessibilityHint("Enter a UTC date and time, such as 2000-01-01T00:00:00Z, or Unix seconds.")
     }
 
     @ViewBuilder
