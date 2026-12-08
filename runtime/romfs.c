@@ -12,6 +12,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "mods.h"
 #include "rt.h"
 
 #define EMPTY 0xFFFFFFFFu
@@ -167,7 +168,7 @@ static char *rel_path(File *f) {
     return s;
 }
 
-bool romfs_open(const char *base_dir, const char *const *overlays, int noverlays) {
+static bool romfs_open(const char *base_dir, const char *const *overlays, int noverlays) {
     Dir *root = scan(base_dir, "", 0);
     if (!root) { LOG("[romfs] cannot read %s\n", base_dir); return false; }
     for (int i = 0; i < noverlays; i++) {
@@ -245,6 +246,19 @@ bool romfs_open(const char *base_dir, const char *const *overlays, int noverlays
     return true;
 }
 
+static void mount_game_romfs(void) {
+    char base[1024];
+    snprintf(base, sizeof base, "%s/romfs", g_game_dir);
+    const char *layers[64];
+    int count = mods_romfs_layers(layers, 64);
+    if (!romfs_open(base, layers, count)) FATAL("cannot read the game's romfs folder (%s)\n", base);
+}
+
+void romfs_mount(void) {
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, mount_game_romfs);
+}
+
 uint64_t romfs_size(void) { return g_size; }
 
 // ---- host file descriptors (a small cache: the image has tens of thousands of files)
@@ -291,6 +305,8 @@ const char *romfs_file_at(uint64_t off) {
 }
 
 const char *romfs_host_path(const char *rpath) {
+    // After a native restore, a direct lookup can precede the first storage IPC request.
+    romfs_mount();
     while (*rpath == '/') rpath++;
     for (int i = 0; i < g_nfiles; i++)  // (rare: movies)
         if (!strcasecmp(g_files[i]->rpath, rpath)) return g_files[i]->path;

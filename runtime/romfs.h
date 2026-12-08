@@ -2,11 +2,10 @@
 // romfs/) with mod folders layered on top. Only the image's tables live in memory; file data is read from the
 // host files when the game reads that part of the image.
 #pragma once
-#include <stdbool.h>
 #include <stdint.h>
 
-// Builds the image from base_dir and the given overlay folders (later ones win; files they add are added).
-bool romfs_open(const char *base_dir, const char *const *overlays, int noverlays);
+// Build the game's image and its overlays once per process, before serving storage requests.
+void romfs_mount(void);
 uint64_t romfs_size(void);
 // Reads image bytes [off, off+size) into dst. Returns the bytes read (short only past the end).
 uint64_t romfs_read(uint8_t *dst, uint64_t off, uint64_t size);
