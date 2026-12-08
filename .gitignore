@@ -2,7 +2,9 @@
 /generated/
 /generated-*/
 /build/
+/build-*/
 /obj/
+/obj-*/
 /build-linux/
 /obj-linux/
 /build-vk/
