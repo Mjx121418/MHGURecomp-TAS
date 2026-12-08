@@ -24,7 +24,7 @@ struct ControllerView: View {
 
             let prompt = model.session?.inspection?.keyboard
             SoftwareKeyboardView(model: model, prompt: prompt)
-                .id([model.stateLoadCount, UInt64(prompt?.id ?? 0)])
+                .id(prompt?.id)
         }
         .padding(14)
         .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))

@@ -1,7 +1,7 @@
 // swift-tools-version: 5.9
 import PackageDescription
 
-// The wire library and its fixtures can also be built in a Linux guest.
+// The wire library and its fixtures can also be built on Linux.
 var products: [Product] = [.library(name: "TASWire", targets: ["TASWire"])]
 var targets: [Target] = [
     .systemLibrary(name: "CZlib", pkgConfig: "zlib", providers: [.apt(["zlib1g-dev"])]),

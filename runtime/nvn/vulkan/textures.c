@@ -1,6 +1,6 @@
 // Vulkan textures: NVN formats, images, change-detected uploads from guest memory, views and samplers. Ported from
 // LAS Recomp's runtime/nvn/vulkan/textures.c (without its output scaling and texture patches); guest addresses go
-// through G2H. The VM uses a smaller image for the depth-only shadow atlas.
+// through G2H.
 #include <errno.h>
 #include <float.h>
 #include <inttypes.h>
@@ -9,7 +9,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "../../tas/remote.h"
 #include "vk.h"
 #include "../astc.h"
 #include "../state.h"
@@ -204,7 +203,6 @@ void vk_defer_buffer(VkBuffer b, VmaAllocation mem) { defer((Dead){.buf = b, .me
 static void create_image(NvnTexture *t, TexBackend *b) {
     VkFmt mf = fmt_of(t->format);
     uint32_t tw = t->width ? t->width : 1, th = t->height ? t->height : 1;
-    if (b->compact_shadow) { tw /= 4; th /= 4; }
     VkImageType type = VK_IMAGE_TYPE_2D;
     uint32_t layers = 1, depth = 1;
     switch (t->target) {
@@ -326,18 +324,12 @@ static void destroy_image(TexBackend *b) {
     b->mem = VK_NULL_HANDLE;
 }
 
-static TexBackend *tex_backend(NvnTexture *t, bool render_target) {
+static TexBackend *tex_backend(NvnTexture *t) {
     TexBackend *b = t->backend;
     if (b) return b;
     vk_collect_dead();
     b = calloc(1, sizeof *b);
-    // Leave textures first used for a CPU upload or a copy at their logical size.
-    b->compact_shadow = render_target && tas_remote_is_vm() && t->target == 1 && t->samples <= 1 &&
-                        t->levels <= 1 && (t->flags & 8) && t->width == 1024 && t->height == 3072 &&
-                        t->format == 0x34 && format_supports(VK_FORMAT_D32_SFLOAT,
-                            VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT);
     create_image(t, b);
-    if (b->compact_shadow) LOG("[vk] VM shadow atlas: %ux%u -> %ux%u\n", t->width, t->height, b->width, b->height);
     t->backend = b;
     track_image(t, b);
     return b;
@@ -514,8 +506,8 @@ bool vk_checkpoint_images(FILE *file, bool restore) {
             pthread_mutex_lock(&pending_lock);
             bool pending = b->pending_rgba != NULL;
             pthread_mutex_unlock(&pending_lock);
-            if (pending || b->compact_shadow) {
-                LOG("[tas] unsupported pending upload or compact shadow atlas at checkpoint\n");
+            if (pending) {
+                LOG("[tas] unsupported pending upload at checkpoint\n");
                 return false;
             }
             if (!b->gpu_owned && !b->dynamic) continue;  // guest-backed; upload from restored RAM on first use
@@ -532,7 +524,7 @@ bool vk_checkpoint_images(FILE *file, bool restore) {
         NvnTexture *t = G2H(record.texture);
         if (!nvn_allocation_is(t, sizeof *t, NVN_TEXTURE) || t->backend ||
             (record.flags & ~(STATE_GPU_OWNED | STATE_DYNAMIC | STATE_PRESENTED))) return false;
-        TexBackend *b = tex_backend(t, false);
+        TexBackend *b = tex_backend(t);
         b->gpu_owned = !!(record.flags & STATE_GPU_OWNED);
         b->dynamic = !!(record.flags & STATE_DYNAMIC);
         b->presented = !!(record.flags & STATE_PRESENTED);
@@ -712,7 +704,7 @@ static void upload_texture(NvnTexture *t, TexBackend *b) {
 }
 
 TexBackend *vk_tex(NvnTexture *t, bool for_render) {
-    TexBackend *b = tex_backend(t, false);
+    TexBackend *b = tex_backend(t);
     if (b->pending_rgba) upload_pending(b);
     if (for_render) b->gpu_owned = true;
     else if (!b->gpu_owned) {
@@ -724,30 +716,8 @@ TexBackend *vk_tex(NvnTexture *t, bool for_render) {
     return b;
 }
 
-// NVN transfers use logical texel coordinates. Expand a compact atlas on its
-// first transfer and retain the expanded image for the rest of its lifetime.
-TexBackend *vk_tex_for_copy(NvnTexture *t, bool for_render) {
-    TexBackend *b = vk_tex(t, for_render);
-    if (!b->compact_shadow) return b;
-
-    VkImage source = b->image;
-    VmaAllocation memory = b->mem;
-    VkImageSubresourceLayers depth = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
-    VkImageBlit blit = {.srcSubresource = depth, .dstSubresource = depth,
-                        .srcOffsets = {{0, 0, 0}, {(int32_t)b->width, (int32_t)b->height, 1}},
-                        .dstOffsets = {{0, 0, 0}, {(int32_t)t->width, (int32_t)t->height, 1}}};
-    views_forget(b);
-    b->compact_shadow = false;
-    create_image(t, b);
-    VkCommandBuffer cb = vk_cmd();
-    vk_full_barrier(cb);
-    vkCmdBlitImage(cb, source, VK_IMAGE_LAYOUT_GENERAL, b->image, VK_IMAGE_LAYOUT_GENERAL, 1, &blit, VK_FILTER_NEAREST);
-    vk_defer_image(source, memory);
-    return b;
-}
-
-void renderer_mark_gpu_owned(NvnTexture *t) { tex_backend(t, true)->gpu_owned = true; }
-void renderer_mark_dynamic(NvnTexture *t) { tex_backend(t, false)->dynamic = true; }
+void renderer_mark_gpu_owned(NvnTexture *t) { tex_backend(t)->gpu_owned = true; }
+void renderer_mark_dynamic(NvnTexture *t) { tex_backend(t)->dynamic = true; }
 void backend_pool_written(uint64_t addr, uint64_t size) { (void)addr; (void)size; }
 
 // Host-produced texel data (decoded video, any thread): applied on the render thread at the texture's next use.

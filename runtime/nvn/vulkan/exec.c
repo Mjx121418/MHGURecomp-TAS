@@ -319,8 +319,8 @@ bool vk_finish_readback(VkSpan span, uint64_t size) {
                          0, 0, NULL, 1, &barrier, 0, NULL);
     uint64_t seq = vk_pending_seq();
     renderer_submit();
-    // A counted VM step or a video export must deliver the presented pixels.
-    if (tas_remote_wait_for_frame() || tas_video_enabled()) {
+    // Video export must deliver the presented pixels.
+    if (tas_video_enabled()) {
         if (!wait_for_seq(seq, UINT64_MAX)) return false;
     } else {
         vk_wait_seq(seq);
@@ -567,7 +567,7 @@ static void set_state(_Atomic int *state, int v, uint64_t t_req) {
     pthread_mutex_unlock(&ready_lock);
 }
 
-// Native replay and advancing VM TAS wait for the builds their draws and dispatches need.
+// Native replay and savestate sessions wait for builds their draws and dispatches need.
 // Other sessions use MHGU_PIPE_WAIT_MS per frame to bound waits for cold builds.
 static int64_t wait_budget_ns;
 static uint64_t wait_frame = ~0ull;
@@ -586,7 +586,7 @@ static bool await_build(_Atomic int *state, void *job, int64_t min_wait_ns) {
     uint64_t f = vk_frame_counter();
     if (f != wait_frame) wait_frame = f, wait_budget_ns = budget;
     int64_t allowed = wait_budget_ns > min_wait_ns ? wait_budget_ns : min_wait_ns;
-    // Shader readiness must not depend on how quickly the host ran the VM after a restore.
+    // Deterministic rendering waits for required builds regardless of cache state.
     bool wait = tas_remote_wait_for_shader_build();
     if (!wait && allowed <= 0) return false;
     uint64_t t0 = plat_now_ns(), deadline = wait ? UINT64_MAX : t0 + (uint64_t)allowed;
@@ -803,7 +803,6 @@ void vk_framebuffers_forget_view(VkImageView v) {
 // ================================================================== passes
 static VkFormat pass_color[8], pass_depth;
 static uint32_t pass_ncolor, pass_samples = 1, pass_w, pass_h;
-static float pass_scale = 1.0f;
 static VkRenderPass pass_rp;
 
 // Redundant-state filter: what draw() last set in the current command buffer (forgotten whenever something else may
@@ -1009,7 +1008,6 @@ static void begin_pass(void) {
     uint32_t nviews = 0, minw = UINT32_MAX, minh = UINT32_MAX;
     pass_ncolor = (uint32_t)st.rt.ncolor;
     pass_samples = 1;
-    pass_scale = 1.0f;
     for (int i = 0; i < st.rt.ncolor; i++) {
         NvnTexture *t = st.rt.color[i];
         pass_color[i] = VK_FORMAT_UNDEFINED;
@@ -1040,7 +1038,6 @@ static void begin_pass(void) {
             if (ew < minw) minw = ew;
             if (eh < minh) minh = eh;
             if (!pass_ncolor) pass_samples = b->samples;
-            if (b->compact_shadow) pass_scale = 0.25f;
         }
     }
     if (minw == UINT32_MAX) minw = minh = 16;
@@ -1092,13 +1089,6 @@ static VkRect2D scissor_rect(void) {
     int x = st.scissor[0][0], y = st.scissor[0][1], sw = st.scissor[0][2], sh = st.scissor[0][3];
     if (!st.rt.ncolor && g_shadow_scissor_mode == 1) { x = (int)st.viewport[0][0]; y = (int)st.viewport[0][1]; sw = (int)st.viewport[0][2]; sh = (int)st.viewport[0][3]; }
     if (!st.rt.ncolor && g_shadow_scissor_mode == 2) y = 2 * (int)st.viewport[0][1] + (int)st.viewport[0][3] - y - sh;
-    if (pass_scale != 1.0f) {
-        double x0 = floor(x * (double)pass_scale), y0 = floor(y * (double)pass_scale);
-        sw = (int)(ceil(((double)x + sw) * pass_scale) - x0);
-        sh = (int)(ceil(((double)y + sh) * pass_scale) - y0);
-        x = (int)x0;
-        y = (int)y0;
-    }
     if (x < 0) { sw += x; x = 0; }
     if (y < 0) { sh += y; y = 0; }
     if (w > (int)pass_w) w = (int)pass_w;
@@ -1380,7 +1370,7 @@ static void clear(int index, int kind, const void *color, uint32_t mask, bool de
     if (stencil) vkCmdSetStencilReference(cb, VK_STENCIL_FACE_FRONT_AND_BACK, sval);
     int w, h;
     pass_size(&w, &h);
-    VkViewport vp = {0, 0, w ? w * pass_scale : (float)pass_w, h ? h * pass_scale : (float)pass_h, 0, 1};
+    VkViewport vp = {0, 0, (float)(w ? w : (int)pass_w), (float)(h ? h : (int)pass_h), 0, 1};
     vkCmdSetViewport(cb, 0, 1, &vp);
     vkCmdSetScissor(cb, 0, 1, &rect);
     float pc[8] = {0};
@@ -2365,25 +2355,6 @@ static uint64_t prog_fs_hash(Prog *p) {
     return p->chash[1];
 }
 
-static void copy_texture(const TexRef *src, const TexRef *dst, uint64_t flags);
-
-// The VM copies the scene into the FXAA output so later passes can use it normally.
-static bool vm_copy_fxaa(Prog *pr) {
-    const uint64_t fxaa_fs_hash = 0x8530ded68f4407dfull;
-    if (!tas_remote_is_vm() || pr->fi->ntex != 1 || !st.rt.ncolor || !st.rt.color[0] || prog_fs_hash(pr) != fxaa_fs_hash)
-        return false;
-    NvnTexture *src = shader_texture_object(1, &pr->fi->tex[0]);
-    if (!src || src == st.rt.color[0]) return false;
-
-    TexRef s = {.tex = (uint64_t)(uintptr_t)src};
-    TexRef d = {.tex = (uint64_t)(uintptr_t)st.rt.color[0], .view = st.rt.cview[0], .has_view = st.rt.has_cview[0]};
-    copy_texture(&s, &d, 0);
-    static bool logged;
-    if (!logged) { LOG("[vk] VM FXAA pass replaced with a scene copy\n"); logged = true; }
-    gp_mark("  VM FXAA copy");
-    return true;
-}
-
 // NV12 movie draws sample full-size R8 luma and half-size RG8 chroma. The game
 // rotates between texture pairs, so check each pair for writes from its first draw.
 static bool mark_movie_planes(Prog *pr) {
@@ -2416,7 +2387,6 @@ static void draw(CmdRec *r, bool indexed) {
     VkPrimitiveTopology topo;
     bool native = topology(mode, &topo);
     if (!native && mode != 6 && mode != 7 && mode != 9) { stat_skipped++; return; }
-    if (vm_copy_fxaa(pr)) return;
 
     bool movie = mark_movie_planes(pr);
     resolve_feedback(pr);
@@ -2526,8 +2496,7 @@ static void draw(CmdRec *r, bool indexed) {
         if (ss_need(SS_DB, !memcmp(ss.db, f, sizeof f))) { memcpy(ss.db, f, sizeof f); vkCmdSetDepthBias(cb, f[1], f[2], f[0]); }
     }
     float *vp = st.viewport[0];
-    set_viewport(cb, vp[0] * pass_scale, vp[1] * pass_scale, vp[2] * pass_scale, vp[3] * pass_scale,
-                 st.depth_range[0][0], st.depth_range[0][1]);
+    set_viewport(cb, vp[0], vp[1], vp[2], vp[3], st.depth_range[0][0], st.depth_range[0][1]);
     apply_scissor(cb);
 
     // ---- descriptor sets
@@ -2727,7 +2696,7 @@ static void copy_buffer_to_texture(uint64_t src, const TexRef *dst) {
                              (unsigned long long)row, (unsigned long long)img, (unsigned long long)st.copy_row_stride,
                              (unsigned long long)st.copy_image_stride);
     }
-    TexBackend *b = vk_tex_for_copy(t, false);  // prior CPU contents uploaded first
+    TexBackend *b = vk_tex(t, false);  // prior CPU contents uploaded first
     renderer_mark_gpu_owned(t);
     if (b->aspect == (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT) || b->astc_bw) return;
     bool array = b->layers > 1 && b->depth == 1;
@@ -2765,7 +2734,7 @@ static void copy_texture_to_buffer(const TexRef *src, uint64_t dst) {
     uint64_t row = 0, img = 0;
     copy_region_dims(t, src, &fi, rg, &level, &row, &img);
     if (!fi || !fi->bpb || fi->bpb == 3 || row % fi->bpb) return;
-    TexBackend *b = vk_tex_for_copy(t, false);
+    TexBackend *b = vk_tex(t, false);
     bool array = b->layers > 1 && b->depth == 1;
     uint32_t nz = (uint32_t)rg[5];
     uint64_t total = img * nz;
@@ -2792,7 +2761,7 @@ static void copy_texture(const TexRef *src, const TexRef *dst, uint64_t flags) {
     if (g_dump_active) LOG("[dump] copy %p -> %p\n", (void *)st_, (void *)dt);
     vk_end_pass();
     st.rt_dirty = true;
-    TexBackend *s = vk_tex_for_copy(st_, false), *d = vk_tex_for_copy(dt, true);
+    TexBackend *s = vk_tex(st_, false), *d = vk_tex(dt, true);
     renderer_mark_gpu_owned(dt);
     const int32_t *sr = src->region, *dr = dst->region;
     int sx0 = sr[0], sy0 = sr[1], dx0 = dr[0], dy0 = dr[1];

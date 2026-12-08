@@ -127,19 +127,6 @@ package struct MovieStart {
         defer { try? file.close() }
         try self.init(encoded: file.read(upToCount: Self.encodedLimit + 1) ?? Data())
     }
-
-    init(vmReply data: Data) throws {
-        guard data.count >= 16 else { throw ProtocolError.invalidMessage("Invalid VM starting save reply.") }
-        let epoch = data.bigEndian(UInt64.self, at: 0)
-        let systemSize = Int(data.bigEndian(UInt32.self, at: 8))
-        let backupSize = Int(data.bigEndian(UInt32.self, at: 12))
-        guard epoch <= UInt64(Self.maxEpoch), systemSize <= Self.fileLimit, backupSize <= Self.fileLimit,
-              data.count == 16 + systemSize + backupSize else {
-            throw ProtocolError.invalidMessage("Invalid VM starting save reply.")
-        }
-        try self.init(epoch: Int64(epoch), system: Data(data[16..<(16 + systemSize)]),
-                      backup: Data(data.suffix(backupSize)))
-    }
 }
 
 extension Data {

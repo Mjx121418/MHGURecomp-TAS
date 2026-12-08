@@ -124,7 +124,7 @@ package final class LocalSession {
         let pipe = Pipe()
         let video = try PendingVideo(output: output, pipe: pipe)
         var environment = environment
-        for key in ["MHGU_TAS_INTERACTIVE", "MHGU_TAS_VM_VSOCK", "MHGU_TAS_FRONTEND_PORT"] {
+        for key in ["MHGU_TAS_INTERACTIVE", "MHGU_TAS_FRONTEND_PORT"] {
             environment.removeValue(forKey: key)
         }
         environment["MHGU_TAS_VIDEO"] = "1"
@@ -169,7 +169,7 @@ package final class LocalSession {
             guard let connection else { return }
             do {
                 let input = try connection.exportMovie()
-                let start = try movieStart ?? connection.movieStart()
+                let start = movieStart
                 let movie = try start.map { try InputMovie.wrap(input, start: $0) } ?? input
                 try movie.write(to: url, options: .atomic)
                 DispatchQueue.main.async { completion(start != nil) }
@@ -179,34 +179,24 @@ package final class LocalSession {
         }
     }
 
-    package func transferState(at url: URL, loading: Bool,
-                               completion: @escaping (Result<SessionState?, Error>) -> Void) {
+    package func saveState(to url: URL, completion: @escaping (Result<Void, Error>) -> Void) {
         queue.async { [self] in
             do {
                 guard let connection else { throw ProtocolError.disconnected }
-                var state: SessionState?
-                if loading {
-                    try connection.loadState(from: url)
-                    lastFrame = 0
-                    state = try connection.state()
-                } else if nativeSavestates {
-                    guard let workingSaveDirectory else {
-                        throw ProtocolError.invalidMessage("Native states require an isolated working save.")
-                    }
-                    let save = workingSaveDirectory.appendingPathComponent("save", isDirectory: true)
-                    try NativeStateSlot.write(to: url, from: save, movieStart: movieStart, connection: connection)
-                } else {
-                    try connection.saveState(to: url)
+                guard nativeSavestates, let workingSaveDirectory else {
+                    throw ProtocolError.invalidMessage("Native states require an isolated working save.")
                 }
-                let restored = state
-                DispatchQueue.main.async { completion(.success(restored)) }
+                let save = workingSaveDirectory.appendingPathComponent("save", isDirectory: true)
+                try NativeStateSlot.write(to: url, from: save, movieStart: movieStart, connection: connection)
+                DispatchQueue.main.async { completion(.success(())) }
             } catch {
-                if nativeSavestates, let protocolError = error as? ProtocolError, case .invalidMessage = protocolError {
+                switch error {
+                case ProtocolError.invalidMessage:
                     emit(.error(error.localizedDescription))
-                } else if nativeSavestates && !(error is ProtocolError) {
-                    emit(.error(error.localizedDescription))
-                } else {
+                case is ProtocolError:
                     handle(error)
+                default:
+                    emit(.error(error.localizedDescription))
                 }
                 DispatchQueue.main.async { completion(.failure(error)) }
             }

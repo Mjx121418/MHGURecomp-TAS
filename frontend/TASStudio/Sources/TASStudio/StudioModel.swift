@@ -26,7 +26,6 @@ final class StudioModel: ObservableObject {
     @Published private(set) var active = false
     @Published private(set) var exportingVideo = false
     @Published private(set) var transferringState = false
-    @Published private(set) var stateLoadCount: UInt64 = 0
     @Published private(set) var input = ControllerInput()
     @Published private(set) var latchedButtons: UInt16 = 0
     @Published private(set) var stickValues = [0, 0, 0, 0]
@@ -212,55 +211,39 @@ final class StudioModel: ObservableObject {
         panel.title = "Save TAS State"
         panel.nameFieldStringValue = "Checkpoint \(session?.checkpoint ?? 0).mhgu-state"
         panel.prompt = "Save State"
-        if panel.runModal() == .OK, let url = panel.url { transferState(at: url, loading: false) }
+        guard panel.runModal() == .OK, let url = panel.url, canUseSavestates else { return }
+        transferringState = true
+        hasError = false
+        message = "Saving state…"
+        driver.saveState(to: url) { [weak self] result in
+            guard let self else { return }
+            self.transferringState = false
+            if case .success = result { self.message = "Saved \(url.lastPathComponent)." }
+        }
     }
 
     func loadState() {
-        guard canUseSavestates else { return }
+        guard canUseSavestates, let launch = nativeLaunch else { return }
         let panel = NSOpenPanel()
         panel.title = "Load TAS State"
         panel.prompt = "Load State"
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
-        if panel.runModal() == .OK, let url = panel.url {
-            if let launch = nativeLaunch {
-                do {
-                    let slot = try NativeStateSlot(opening: url)
-                    restartingNative = true
-                    transferringState = true
-                    hasError = false
-                    message = "Loading state…"
-                    driver.stop { [weak self] in
-                        guard let self, self.restartingNative else { return }
-                        self.restartingNative = false
-                        self.launch(launch.executable, environment: launch.environment, nativeState: slot)
-                    }
-                } catch {
-                    hasError = true
-                    message = error.localizedDescription
-                }
-            } else { transferState(at: url, loading: true) }
-        }
-    }
-
-    private func transferState(at url: URL, loading: Bool) {
-        guard canUseSavestates else { return }
-        transferringState = true
-        hasError = false
-        message = loading ? "Loading state…" : "Saving state…"
-        driver.transferState(at: url, loading: loading) { [weak self] result in
-            guard let self else { return }
-            self.transferringState = false
-            guard case let .success(restored) = result else { return }
-            if let restored {
-                self.stateLoadCount &+= 1
-                self.previousInspection = nil
-                self.session = restored
-                self.preview = nil
-                self.previewNumber = 0
-                self.adoptInput(from: restored)
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            let slot = try NativeStateSlot(opening: url)
+            restartingNative = true
+            transferringState = true
+            hasError = false
+            message = "Loading state…"
+            driver.stop { [weak self] in
+                guard let self, self.restartingNative else { return }
+                self.restartingNative = false
+                self.launch(launch.executable, environment: launch.environment, nativeState: slot)
             }
-            self.message = loading ? "Loaded \(url.lastPathComponent)." : "Saved \(url.lastPathComponent)."
+        } catch {
+            hasError = true
+            message = error.localizedDescription
         }
     }
 

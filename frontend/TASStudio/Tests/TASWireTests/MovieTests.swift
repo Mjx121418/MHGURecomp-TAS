@@ -44,19 +44,6 @@ final class MovieTests: XCTestCase {
         }
     }
 
-    func testVMSeedUsesBothFilesAndEpoch() throws {
-        var reply = Data()
-        reply.appendBigEndian(UInt64(1_700_000_000))
-        reply.appendBigEndian(UInt32(2))
-        reply.appendBigEndian(UInt32(3))
-        reply.append(contentsOf: [1, 2, 3, 4, 5])
-        let start = try MovieStart(vmReply: reply)
-        XCTAssertEqual(start.epoch, 1_700_000_000)
-        XCTAssertEqual(start.system, Data([1, 2]))
-        XCTAssertEqual(start.backup, Data([3, 4, 5]))
-        XCTAssertThrowsError(try MovieStart(vmReply: reply.dropLast()))
-    }
-
     func testKeyboardStreamInMovie() throws {
         let work = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: work, withIntermediateDirectories: false)

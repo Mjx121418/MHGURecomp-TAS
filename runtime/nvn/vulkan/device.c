@@ -704,7 +704,7 @@ bool renderer_checkpoint(FILE *file, bool restore) {
     if (restore) backend_init();
     vk_lock();
     DeviceState current = {.driver = g_vk.props.driverVersion, .vendor = g_vk.props.vendorID, .device = g_vk.props.deviceID,
-                           .width = g_render_size[0], .height = g_render_size[1]};
+                           .width = DOCKED_WIDTH, .height = DOCKED_HEIGHT};
     memcpy(current.pipeline_uuid, g_vk.props.pipelineCacheUUID, VK_UUID_SIZE);
     uint64_t frames = g_frames;
     bool ok;

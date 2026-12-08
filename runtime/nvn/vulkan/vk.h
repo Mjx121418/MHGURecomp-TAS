@@ -110,7 +110,7 @@ typedef struct TexBackend {
     VkImageViewType base_type;
     uint32_t width, height, depth, layers, levels, samples;
     VkImageAspectFlags aspect;
-    bool gpu_owned, uploaded, dynamic, compact_shadow;
+    bool gpu_owned, uploaded, dynamic;
     uint64_t data_hash, sample_hash, checked_at, full_frame;
     uint32_t wgen;       // page write tracking generation at the last upload check
     bool presented;
@@ -123,7 +123,6 @@ typedef struct TexBackend {
 } TexBackend;
 
 TexBackend *vk_tex(NvnTexture *t, bool for_render);  // backend image (uploads CPU contents unless for_render)
-TexBackend *vk_tex_for_copy(NvnTexture *t, bool for_render);  // preserves logical dimensions for NVN transfers
 VkFormat vk_format(uint32_t nvn_format);
 bool vk_format_alpha_one(uint32_t nvn_format);
 bool renderer_format_is_depth(uint32_t f);

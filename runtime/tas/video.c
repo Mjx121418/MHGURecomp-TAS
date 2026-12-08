@@ -23,7 +23,7 @@ enum { AUDIO_SAMPLE_TICKS = TAS_TICK_HZ / TAS_VIDEO_AUDIO_RATE, AUDIO_PACKET_FRA
 void tas_video_configure(bool fixed_replay) {
     const char *value = getenv("MHGU_TAS_VIDEO");
     if (!value) return;
-    if (strcmp(value, "1") || !fixed_replay || getenv("MHGU_TAS_VM_VSOCK") || getenv("MHGU_TAS_FRONTEND_PORT"))
+    if (strcmp(value, "1") || !fixed_replay || getenv("MHGU_TAS_FRONTEND_PORT"))
         FATAL("TAS video requires MHGU_TAS_VIDEO=1 and an automatic native replay\n");
 #ifdef MHGU_NULL_BACKEND
     FATAL("TAS video requires the Vulkan renderer\n");

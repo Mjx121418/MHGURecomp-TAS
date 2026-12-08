@@ -50,12 +50,12 @@ final class ProtocolTests: XCTestCase {
         XCTAssertNil(state.inspection?.keyboard)
         XCTAssertNil(state.inspection?.enemies?[1]?.maxHp)
 
-        var vm = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
-        vm["supportsSavestates"] = true
-        let vmState = try JSONDecoder().decode(SessionState.self, from: JSONSerialization.data(withJSONObject: vm))
-        XCTAssertTrue(vmState.canUseSavestates)
-        vm["pending"] = true
-        let busyState = try JSONDecoder().decode(SessionState.self, from: JSONSerialization.data(withJSONObject: vm))
+        var native = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        native["supportsSavestates"] = true
+        let nativeState = try JSONDecoder().decode(SessionState.self, from: JSONSerialization.data(withJSONObject: native))
+        XCTAssertTrue(nativeState.canUseSavestates)
+        native["pending"] = true
+        let busyState = try JSONDecoder().decode(SessionState.self, from: JSONSerialization.data(withJSONObject: native))
         XCTAssertFalse(busyState.canUseSavestates)
     }
 
@@ -376,10 +376,10 @@ final class ProtocolTests: XCTestCase {
         }
         func save(_ name: String) async throws -> NativeStateSlot {
             let url = scratch.appendingPathComponent(name)
-            var result: Result<SessionState?, Error>?
-            driver.transferState(at: url, loading: false) { result = $0 }
+            var result: Result<Void, Error>?
+            driver.saveState(to: url) { result = $0 }
             try await waitFor("the native state folder") { result != nil }
-            _ = try XCTUnwrap(result).get()
+            try XCTUnwrap(result).get()
             return try NativeStateSlot(opening: url)
         }
 

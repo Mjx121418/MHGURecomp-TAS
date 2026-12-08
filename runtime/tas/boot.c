@@ -55,7 +55,7 @@ bool tas_boot_configure(void) {
     const char *frontend_state = getenv("MHGU_TAS_NATIVE_STATE");
     if (frontend_state) {
         if (strcmp(frontend_state, "1") || !interactive || !getenv("MHGU_TAS_FRONTEND_PORT") ||
-            getenv("MHGU_TAS_VM_VSOCK") || probe.save_state || frame_trace || record ||
+            probe.save_state || frame_trace || record ||
             (probe.load_state && (script || value)) || tas_video_enabled())
             FATAL("MHGU_TAS_NATIVE_STATE=1 requires an interactive native frontend session\n");
         probe.frontend_state = true;
@@ -79,8 +79,9 @@ bool tas_boot_configure(void) {
         errno = 0;
         char *end;
         uintmax_t seconds = strtoumax(epoch, &end, 10);
-        if (errno || *epoch < '0' || *epoch > '9' || *end || !tas_boot_set_unix_epoch(seconds))
+        if (errno || *epoch < '0' || *epoch > '9' || *end || seconds > TAS_MAX_UNIX_EPOCH)
             FATAL("MHGU_TAS_UNIX_EPOCH must be Unix seconds in [0, %" PRId64 "]\n", TAS_MAX_UNIX_EPOCH);
+        probe.unix_epoch = (int64_t)seconds;
     }
     probe.checkpoints = script ? (uint64_t)probe.input_intervals + 1 : 0;
     if (value) {
@@ -95,7 +96,7 @@ bool tas_boot_configure(void) {
 #endif
         const char *silent = getenv("MHGU_NO_AUDIO");
         if (interactive || !silent || strcmp(silent, "1") ||
-            getenv("MHGU_TAS_VM_VSOCK") || getenv("MHGU_TAS_FRONTEND_PORT"))
+            getenv("MHGU_TAS_FRONTEND_PORT"))
             FATAL("TAS thread restart test requires a silent automatic native replay\n");
         probe.test_restart_at = checkpoint_count(restart, "MHGU_TAS_TEST_RESTART_THREADS");
         if (probe.test_restart_at >= probe.checkpoints)
@@ -108,7 +109,7 @@ bool tas_boot_configure(void) {
         const char *silent = getenv("MHGU_NO_AUDIO");
         if (frame_trace && (!silent || strcmp(silent, "1"))) FATAL("TAS frame traces require MHGU_NO_AUDIO=1\n");
         if (!probe.frontend_state && (interactive || tas_video_enabled() ||
-            getenv("MHGU_TAS_VM_VSOCK") || getenv("MHGU_TAS_FRONTEND_PORT")))
+            getenv("MHGU_TAS_FRONTEND_PORT")))
             FATAL("Native savestates and frame traces require an automatic native replay\n");
         if (save_at) {
             probe.save_at = checkpoint_count(save_at, "MHGU_TAS_SAVE_CHECKPOINT");
@@ -122,13 +123,6 @@ bool tas_boot_configure(void) {
 
 bool tas_boot_native_state(void) { return probe.frontend_state || probe.save_state || probe.load_state; }
 
-bool tas_boot_set_unix_epoch(uint64_t epoch) {
-    if (epoch > TAS_MAX_UNIX_EPOCH) return false;
-    probe.unix_epoch = (int64_t)epoch;
-    return true;
-}
-
-uint64_t tas_boot_unix_epoch(void) { return (uint64_t)probe.unix_epoch; }
 bool tas_boot_frontend_state(void) { return probe.frontend_state; }
 
 bool tas_boot_live_input(void) {

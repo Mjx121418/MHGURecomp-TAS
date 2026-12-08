@@ -88,7 +88,6 @@ Service *audio_restore_service(const TasIpcServiceState *descriptor, uint32_t ad
 bool audio_checkpoint_ordinals(FILE *file, bool restore);
 bool ipc_write_checkpoint(FILE *file, KObject *const objects[KERNEL_HANDLE_SLOTS]);
 bool ipc_read_checkpoint(FILE *file, KObject *const objects[KERNEL_HANDLE_SLOTS]);
-bool fs_prepare_starting_save(char *slot, size_t size);
 
 typedef struct { const char *name; ServiceHandler handler; bool named_port; } ServiceDef;
 #if defined(__linux__)

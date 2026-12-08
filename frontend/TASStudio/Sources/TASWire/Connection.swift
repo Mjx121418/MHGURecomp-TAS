@@ -7,14 +7,13 @@ import Glibc
 
 private enum Command: UInt8 {
     case state = 1, frame, pause, resume, step, input, export, stop
-    case saveState, loadState
+    case saveState = 9
     case recordFromHere = 13
-    case movieStart = 15
     case keyboard = 16
 }
 
 private enum Reply: UInt8 {
-    case ok = 0x80, error, state, frame, movie, movieStart
+    case ok = 0x80, error, state, frame, movie
 }
 
 /// A connected version 1 peer. Calls run serially on the frontend's I/O queue.
@@ -152,17 +151,14 @@ public final class TASConnection {
         try expectOK(.keyboard, payload)
     }
 
-    public func saveState(to url: URL) throws { try transferState(.saveState, url) }
-    public func loadState(from url: URL) throws { try transferState(.loadState, url) }
-
-    private func transferState(_ command: Command, _ url: URL) throws {
+    public func saveState(to url: URL) throws {
         let path = Data(url.path.utf8)
         guard url.isFileURL, !path.isEmpty, path.count <= 4096 else {
             throw ProtocolError.invalidMessage("Choose a local savestate path.")
         }
         try setReadTimeout(seconds: 300)
         defer { try? setReadTimeout(seconds: replyTimeout) }
-        try expectOK(command, path)
+        try expectOK(.saveState, path)
     }
 
     fileprivate func setReadTimeout(seconds: Int) throws {
@@ -182,23 +178,9 @@ public final class TASConnection {
         _ = try InputMovie.intervalCount(header: body.prefix(16), byteCount: UInt64(body.count))
         return body
     }
-
-    package func movieStart() throws -> MovieStart? {
-        do {
-            let (kind, body) = try exchange(.movieStart)
-            if kind == .ok, body.isEmpty { return nil }
-            guard kind == .movieStart else {
-                throw ProtocolError.invalidMessage("Expected the VM's starting movie data.")
-            }
-            return try MovieStart(vmReply: body)
-        } catch ProtocolError.rejected(let message) where message == "Invalid command or payload length." ||
-                                                           message == "Unknown TAS frontend command." {
-            return nil
-        }
-    }
 }
 
-/// Binds only to loopback. The game or a trusted VM transport connects to this listener.
+/// Binds only to loopback. The game connects to this listener.
 public final class TASListener {
     private let descriptor: Int32
     public let port: UInt16

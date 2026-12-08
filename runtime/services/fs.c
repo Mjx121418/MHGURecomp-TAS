@@ -204,14 +204,6 @@ static void fs_recover(const char *root) {
     closedir(d);
 }
 
-bool fs_prepare_starting_save(char *slot, size_t size) {
-    const char *root = getenv("MHGU_SAVE_DIR");
-    int length = snprintf(slot, size, "%s/save_0", root ? root : g_save_dir);
-    if (length < 0 || (size_t)length >= size) return false;
-    fs_recover(slot);
-    return true;
-}
-
 static void file(Service *s, IpcReq *req, IpcResp *resp) {
     HostFile *f = s->state;
     switch (req->cmd) {

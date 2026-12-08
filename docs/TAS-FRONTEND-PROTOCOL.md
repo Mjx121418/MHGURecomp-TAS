@@ -1,9 +1,8 @@
 # TAS frontend protocol v1
 
 The game runs as its own process. A frontend provides a trusted TCP listener and launches
-the interactive runtime with the listener details. A VM launcher can forward the same byte
-stream from the guest to the frontend. Checkpoints contain copied values. Preview frames
-contain pixels. GPU handles and guest memory stay in the runtime.
+the interactive runtime with the listener details. Checkpoints contain copied values.
+Preview frames contain pixels. GPU handles and guest memory stay in the runtime.
 
 ## Connect
 
@@ -16,13 +15,12 @@ Set these variables on the game process.
 | MHGU_TAS_FRONTEND_TOKEN | Fresh 32-byte ASCII session token |
 | MHGU_TAS_FRONTEND_HOST | Listener IPv4 address, 127.0.0.1 by default |
 
-TAS Studio also accepts `MHGU_TAS_FRONTEND_CONNECT_TIMEOUT` in seconds for a
-launcher that starts a VM before connecting. Its default is 15 seconds.
+Set `MHGU_TAS_FRONTEND_CONNECT_TIMEOUT` to change how long TAS Studio waits
+for the game to connect. The default is 15 seconds.
 
 The SwiftUI launcher binds a random loopback port and generates a fresh token. The runtime
 connects to it and sends the 11 ASCII bytes of **MHGUTAS1-UI**, followed by the 32 token
-bytes. The frontend validates both before sending commands. A VM transport should preserve
-the stream and use a local or otherwise trusted tunnel.
+bytes. The frontend validates both before sending commands.
 
 Each message has a one-byte kind, a four-byte unsigned big-endian payload size, and that
 many payload bytes. The frontend sends one request at a time and reads its complete reply
@@ -41,10 +39,8 @@ runtime process and holds one connection for its lifetime.
 | 6 | Set live input | u16 button bits and four i16 sticks, all big-endian |
 | 7 | Export input movie | Empty |
 | 8 | Stop | Empty |
-| 9 | Save state | UTF-8 absolute path, up to 4096 bytes. Directory for VM, checkpoint file for native. |
-| 10 | Load VM state | UTF-8 absolute directory path, up to 4096 bytes |
+| 9 | Save state | UTF-8 absolute path, up to 4096 bytes. The path names the checkpoint file. |
 | 13 | Record from the current native replay checkpoint | Empty |
-| 15 | Read boot data for a VM movie | Empty |
 | 16 | Queue or clear inline keyboard input | Prompt ID as u32 big-endian, one action byte (0 clear, 1 change, 2 confirm, 3 cancel), then up to 1,999 UTF-8 bytes without a terminator. Clear and cancel have no text. |
 
 Input uses Switch Npad bits 0–15 and the stick order left X, left Y, right X, right Y.
@@ -75,12 +71,6 @@ checkpoint. The session remains paused with live controls and an unlimited
 checkpoint count. Subsequent exports include the copied prefix and the live
 inputs applied after the switch.
 
-A VM launcher that reports `supportsSavestates: true` accepts commands 9 and 10 while
-paused at a checkpoint with no pending command. The launcher resolves the path on the
-host and acknowledges only after writing or restoring the slot. A new save requires
-an unused directory name. After a successful load, the frontend requests status again
-and fetches preview frames starting at frame number 0.
-
 Set `MHGU_TAS_NATIVE_STATE=1` to launch a
 continuation-enabled native runtime with savestates. The runtime reports
 `supportsSavestates: true` and handles command 9 on its paused controller.
@@ -101,7 +91,6 @@ audio deadline. Counted Step is silent. Set `MHGU_NO_AUDIO=1` to mute playback.
 | 130 | JSON session status and checkpoint inspection values. |
 | 131 | Preview frame. |
 | 132 | Binary `MHGUTAS1` or `MHGUINP2` input stream. |
-| 133 | VM movie boot data. Initial UTC epoch as a u64 and file sizes as two u32s, all big-endian. The original `system` and `system_backup` bytes follow in that order. A zero size means the file was absent. |
 
 TAS Studio packages the input stream with the initial time and save on export.
 `MHGUTAS2` files start with the eight-byte magic and two little-endian u32 section
@@ -145,32 +134,3 @@ wide. During continuous play, the runtime targets 30 preview frames per second. 
 publish completed presentation frames. TAS Studio requests the latest preview at 60 Hz and
 polls the inspector every other tick. It displays the latest frame it received, including
 during a pause.
-
-## Virtio socket transport
-
-`MHGU_TAS_VM_VSOCK=1` enables a Linux guest listener on port 4053 for the host.
-The Apple Virtualization launcher handles the usual frontend handshake on
-loopback and forwards one framed request per guest connection. The guest closes
-the connection after its reply and keeps the listener open across restores.
-
-On a fresh boot, the guest waits for the host before starting the game. The
-launcher can first send guest-only request 14 with the initial epoch as a
-big-endian u64. After acknowledgement, the launcher starts the guest with a
-status request for the bundled or empty save. If
-`MHGU_TAS_VZ_SAVE_DIR` is set, the launcher instead sends guest-only request 12.
-Its body is the big-endian u32 length of `system`, followed by its bytes and the
-bytes of `system_backup` if present. Each file is limited to 16 MiB. The guest
-acknowledges after installing the files in a private directory in guest RAM.
-The guest captures the initial files before the game can write to them and
-returns them on request 15. VM snapshots carry this initial data and the
-current working save.
-
-During Resume and counted steps, the VM waits for shader and pipeline builds
-needed by each draw or compute dispatch. Counted steps also wait for their
-preview copies before publishing the completed frames.
-
-The launcher handles save and load paths on the Mac. Before saving, it sends a
-guest-only request of kind 11 with an empty payload. The guest requires a paused
-checkpoint and returns a status reply once submitted rendering finishes. If the
-wait times out, the request fails. The launcher waits for the connection to
-close before pausing the whole VM.
