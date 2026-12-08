@@ -102,6 +102,7 @@ struct Packet: Sendable {
     static let startingSave: UInt8 = 12
     static let startingEpoch: UInt8 = 14
     static let movieStart: UInt8 = 15
+    static let keyboard: UInt8 = 16
     static let stateReply: UInt8 = 0x82
     static let errorReply: UInt8 = 0x81
     static let ok = Packet(0x80)

@@ -2,10 +2,24 @@
 #pragma once
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 union SDL_Event;
 
 enum { TI_NONE, TI_CHANGED, TI_ENTER, TI_CANCEL };
+enum { TEXTINPUT_CAPACITY = 0x7d0 };
+
+typedef struct {
+    uint32_t id;
+    int max_chars;
+    char text[TEXTINPUT_CAPACITY];
+} TextinputPrompt;
+
+bool textinput_snapshot(TextinputPrompt *out);
+bool textinput_valid_text(const char *text, int max_chars);
+// A zero prompt ID selects the currently open prompt during replay.
+bool textinput_accepts(uint32_t prompt, int event, const char *text);
+bool textinput_replace(uint32_t prompt, int event, const char *text);
 
 // game side (any thread)
 void textinput_begin(const char *initial, int max_chars);  // the game shows a text entry (max_chars <= 0: no limit)

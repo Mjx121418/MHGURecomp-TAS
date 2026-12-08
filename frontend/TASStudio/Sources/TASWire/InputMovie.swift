@@ -34,7 +34,7 @@ public enum InputMovie {
         return (try intervalCount(header: input, byteCount: UInt64(inputSize)), startSize, inputSize)
     }
 
-    /// Unpack the frontend container. Legacy movies can go directly to the runtime.
+    /// Unpack the frontend container. Raw input streams can go directly to the runtime.
     package static func prepareReplay(at url: URL, in directory: URL) throws -> (input: URL, start: MovieStart?) {
         let file = try FileHandle(forReadingFrom: url)
         defer { try? file.close() }
@@ -64,13 +64,16 @@ public enum InputMovie {
     }
 
     static func intervalCount(header: Data, byteCount: UInt64) throws -> UInt32 {
-        guard header.count == 16, header.prefix(8) == Data("MHGUTAS1".utf8),
-              header.suffix(4).allSatisfy({ $0 == 0 }) else {
-            throw ProtocolError.invalidMessage("Expected an MHGUTAS1 input stream.")
+        guard header.count == 16 else {
+            throw ProtocolError.invalidMessage("Incomplete movie input header.")
         }
-        let count = header.withUnsafeBytes { UInt32(littleEndian: $0.loadUnaligned(fromByteOffset: 8, as: UInt32.self)) }
-        guard count > 0, byteCount == 16 + UInt64(count) * 24 else {
-            throw ProtocolError.invalidMessage("Invalid movie interval count.")
+        let count = header.littleEndian(UInt32.self, at: 8)
+        let eventBytes = UInt64(header.littleEndian(UInt32.self, at: 12))
+        let magic = header.prefix(8)
+        let legacy = magic == Data("MHGUTAS1".utf8) && eventBytes == 0
+        let keyboard = magic == Data("MHGUINP2".utf8) && eventBytes >= 16 && byteCount <= maxInputBytes
+        guard (legacy || keyboard), count > 0, byteCount == 16 + UInt64(count) * 24 + eventBytes else {
+            throw ProtocolError.invalidMessage("Invalid movie input header or section lengths.")
         }
         return count
     }

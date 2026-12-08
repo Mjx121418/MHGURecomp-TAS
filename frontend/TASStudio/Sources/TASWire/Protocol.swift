@@ -21,9 +21,18 @@ public struct ControllerInput: Equatable, Sendable {
     }
 }
 
+public enum SoftwareKeyboardAction: UInt8, Decodable, Sendable {
+    case change = 1, confirm, cancel
+}
+
 public struct SessionState: Decodable, Sendable {
     public enum Mode: String, Decodable, Sendable {
         case starting, paused, running, stepping, finished
+    }
+
+    public struct QueuedKeyboard: Decodable, Sendable {
+        public let prompt: UInt32
+        public let action: SoftwareKeyboardAction
     }
 
     public let mode: Mode
@@ -32,6 +41,7 @@ public struct SessionState: Decodable, Sendable {
     public let buttons: UInt16
     public let sticks: [Int16]
     public let inspection: CheckpointState?
+    public let queuedKeyboard: QueuedKeyboard?
     public let supportsSavestates: Bool?
     public let supportsReplayRecording: Bool?
 
@@ -50,13 +60,25 @@ public struct CheckpointState: Decodable, Sendable {
     public let timerBits, gameRng, globalRng: [UInt32]?
     public let appliedInput: AppliedInput?
     public let rngDraws: RNGDraws?
+    public let keyboard: KeyboardPrompt?
     public let players, enemies: [Entity?]?
 
     enum CodingKeys: String, CodingKey {
-        case index, tick, town, players, enemies
+        case index, tick, town, players, enemies, keyboard
         case questNumber = "quest_number", questPhase = "quest_phase", questStage = "quest_stage"
         case timerBits = "timer_bits", gameRng = "game_rng", globalRng = "global_rng"
         case localSlot = "local_slot", appliedInput = "applied_input", rngDraws = "rng_draws"
+    }
+
+    public struct KeyboardPrompt: Decodable, Sendable {
+        public let id: UInt32
+        public let maxChars: Int
+        public let text: String
+
+        enum CodingKeys: String, CodingKey {
+            case id, text
+            case maxChars = "max_chars"
+        }
     }
 
     public struct AppliedInput: Decodable, Sendable {

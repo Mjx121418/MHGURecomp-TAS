@@ -427,8 +427,15 @@ optional `system_backup`. Native sessions use a private working copy of the save
 **Export Movie** creates an `MHGUTAS2` movie with the boot time, compressed starting save,
 and input stream. Native **Replay Movie** uses the embedded starting data automatically,
 including for MP4 export. For legacy `MHGUTAS1` movies, choose the starting save and time
-used by the recording. Pass legacy input streams to `MHGU_TAS_INPUT_SCRIPT` for direct
+used by the recording. Pass a raw input stream to `MHGU_TAS_INPUT_SCRIPT` for direct
 runtime launches.
+
+The controller panel's **Software keyboard** field is enabled when the game opens
+an inline keyboard in a live session. Select **Set Text** to update the game's text,
+**Confirm** to submit it, or **Cancel** to dismiss the prompt. Selecting a new
+action replaces the queued one. Click the selected action again to clear it.
+When paused, step or resume to apply the queued action. Exported movies replay
+the applied actions at the recorded game polls.
 
 For a native replay, **Pause After Frames** counts recorded input intervals. Leave it
 blank to play the whole movie or enter `0` to pause before the first input. At a paused

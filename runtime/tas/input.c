@@ -4,11 +4,13 @@
 
 #include "../rt.h"
 #include "input.h"
+#include "keyboard.h"
 
 #define MOVIE_MAGIC "MHGUTAS1"
+#define KEYBOARD_MOVIE_MAGIC "MHGUINP2"
 enum { MOVIE_HEADER_SIZE = 16, MOVIE_COUNT_OFFSET = 8, MOVIE_PACKET_SIZE = 24 };
 // Keep a single exported movie small enough to transfer as one message.
-static const uint32_t max_export_intervals = ((64u << 20) - MOVIE_HEADER_SIZE) / MOVIE_PACKET_SIZE;
+static const uint32_t max_export_intervals = (TAS_MOVIE_LIMIT - MOVIE_HEADER_SIZE) / MOVIE_PACKET_SIZE;
 
 static const InputPacket neutral;
 static InputPacket *packets;
@@ -51,6 +53,12 @@ static void put_le32(uint8_t *p, uint32_t value) {
     p[1] = (uint8_t)(value >> 8);
     p[2] = (uint8_t)(value >> 16);
     p[3] = (uint8_t)(value >> 24);
+}
+
+static void write_header(uint8_t *header, uint32_t count, uint32_t event_bytes) {
+    memcpy(header, event_bytes ? KEYBOARD_MOVIE_MAGIC : MOVIE_MAGIC, MOVIE_COUNT_OFFSET);
+    put_le32(header + MOVIE_COUNT_OFFSET, count);
+    put_le32(header + MOVIE_COUNT_OFFSET + 4, event_bytes);
 }
 
 static bool write_packet(FILE *file, const InputPacket *input) {
@@ -102,6 +110,7 @@ const char *tas_input_record_from_replay(uint32_t intervals) {
     free(packets);
     packets = NULL;
     selected = &neutral;
+    tas_keyboard_branch(intervals);
     return NULL;
 }
 
@@ -120,8 +129,11 @@ const char *tas_input_copy_movie(uint8_t **data, uint32_t *size) {
     else if (!export.file || !export.count) error = "Advance a frame before exporting.";
     else {
         uint32_t bytes = export.count * MOVIE_PACKET_SIZE;
-        uint8_t *movie = calloc(1, MOVIE_HEADER_SIZE + bytes);
-        if (!movie) error = "Could not allocate the export buffer.";
+        uint32_t event_bytes = tas_keyboard_size();
+        uint32_t total = MOVIE_HEADER_SIZE + bytes + event_bytes;
+        uint8_t *movie = total <= TAS_MOVIE_LIMIT ? malloc(total) : NULL;
+        if (total > TAS_MOVIE_LIMIT) error = "The movie exceeds the 64 MiB export limit.";
+        else if (!movie) error = "Could not allocate the export buffer.";
         else if (fseek(export.file, 0, SEEK_SET) ||
                  fread(movie + MOVIE_HEADER_SIZE, 1, bytes, export.file) != bytes ||
                  fseek(export.file, 0, SEEK_END)) {
@@ -129,10 +141,10 @@ const char *tas_input_copy_movie(uint8_t **data, uint32_t *size) {
             free(movie);
             error = "Could not read the temporary movie.";
         } else {
-            memcpy(movie, MOVIE_MAGIC, MOVIE_COUNT_OFFSET);
-            put_le32(movie + MOVIE_COUNT_OFFSET, export.count);
+            write_header(movie, export.count, event_bytes);
+            if (event_bytes) memcpy(movie + MOVIE_HEADER_SIZE + bytes, tas_keyboard_events(), event_bytes);
             *data = movie;
-            *size = MOVIE_HEADER_SIZE + bytes;
+            *size = total;
         }
     }
     pthread_mutex_unlock(&export.lock);
@@ -145,7 +157,7 @@ bool tas_input_checkpoint_history(FILE *state, uint64_t checkpoint, bool restore
     uint32_t count = (uint32_t)(checkpoint - 1);
     if (!restore && packets) {
         for (uint32_t i = 0; i < count; i++) if (!write_packet(state, &packets[i])) return false;
-        return true;
+        return tas_keyboard_checkpoint(state, count, false);
     }
 
     pthread_mutex_lock(&export.lock);
@@ -171,20 +183,25 @@ bool tas_input_checkpoint_history(FILE *state, uint64_t checkpoint, bool restore
         apply_packet(&applied);
     }
     pthread_mutex_unlock(&export.lock);
-    return ok;
+    return ok && tas_keyboard_checkpoint(state, count, restore);
 }
 
 uint32_t tas_input_load(const char *path) {
     FILE *file = fopen(path, "rb");
     if (!file) FATAL("TAS input: could not open %s\n", path);
     uint8_t header[MOVIE_HEADER_SIZE], row[MOVIE_PACKET_SIZE];
-    if (fread(header, 1, sizeof header, file) != sizeof header ||
-        memcmp(header, MOVIE_MAGIC, MOVIE_COUNT_OFFSET) || le32(header + MOVIE_COUNT_OFFSET + 4))
-        FATAL("TAS input: invalid MHGUTAS1 header in %s\n", path);
+    if (fread(header, 1, sizeof header, file) != sizeof header)
+        FATAL("TAS input: incomplete header in %s\n", path);
+    bool keyboard = !memcmp(header, KEYBOARD_MOVIE_MAGIC, MOVIE_COUNT_OFFSET);
+    uint32_t event_bytes = le32(header + MOVIE_COUNT_OFFSET + 4);
+    if (keyboard ? event_bytes < TAS_KEYBOARD_EVENT_HEADER
+                 : (event_bytes || memcmp(header, MOVIE_MAGIC, MOVIE_COUNT_OFFSET)))
+        FATAL("TAS input: invalid header in %s\n", path);
     uint32_t count = le32(header + MOVIE_COUNT_OFFSET);
     if (!count || fseek(file, 0, SEEK_END)) FATAL("TAS input: invalid interval count in %s\n", path);
     long size = ftell(file);
-    if (size < 0 || (uint64_t)size != sizeof header + (uint64_t)count * sizeof row ||
+    if (size < 0 || (keyboard && (uint64_t)size > TAS_MOVIE_LIMIT) ||
+        (uint64_t)size != sizeof header + (uint64_t)count * sizeof row + event_bytes ||
         fseek(file, sizeof header, SEEK_SET))
         FATAL("TAS input: file size does not match interval count in %s\n", path);
     packets = calloc(count, sizeof *packets);
@@ -197,6 +214,11 @@ uint32_t tas_input_load(const char *path) {
             script_fingerprint = (script_fingerprint ^ row[j]) * UINT64_C(1099511628211);
         if (!read_packet(row, &packets[i])) FATAL("TAS input: invalid packet at interval %" PRIu32 "\n", i);
     }
+    if (!tas_keyboard_read(file, event_bytes, count))
+        FATAL("TAS input: invalid keyboard events in %s\n", path);
+    const uint8_t *events = tas_keyboard_events();
+    for (uint32_t i = 0; i < event_bytes; i++)
+        script_fingerprint = (script_fingerprint ^ events[i]) * UINT64_C(1099511628211);
     if (fgetc(file) != EOF || ferror(file) || fclose(file)) FATAL("TAS input: could not finish reading %s\n", path);
     LOG("[tas] input script intervals %" PRIu32 "\n", count);
     return count;
@@ -206,6 +228,7 @@ void tas_input_select(uint32_t interval) {
     current = interval;
     selected = &packets[interval];
     apply_packet(selected);
+    tas_keyboard_begin_replay(interval);
 }
 
 void tas_input_begin_recording(const char *path) {
@@ -252,10 +275,14 @@ void tas_input_finish_recording(void) {
     if (!recording.path) return;
 
     if (recording.file) {
-        uint8_t count[4];
-        put_le32(count, recording.count);
-        if (fseek(recording.file, MOVIE_COUNT_OFFSET, SEEK_SET) ||
-            fwrite(count, 1, sizeof count, recording.file) != sizeof count || fclose(recording.file))
+        uint32_t event_bytes = tas_keyboard_size();
+        uint8_t header[MOVIE_HEADER_SIZE];
+        write_header(header, recording.count, event_bytes);
+        if (event_bytes && (MOVIE_HEADER_SIZE + (uint64_t)recording.count * MOVIE_PACKET_SIZE + event_bytes > TAS_MOVIE_LIMIT ||
+                            fwrite(tas_keyboard_events(), 1, event_bytes, recording.file) != event_bytes))
+            FATAL("TAS input recording: could not write keyboard events to %s\n", recording.path);
+        if (fseek(recording.file, 0, SEEK_SET) ||
+            fwrite(header, 1, sizeof header, recording.file) != sizeof header || fclose(recording.file))
             FATAL("TAS input recording: could not finish %s\n", recording.path);
         LOG("[tas] recorded %" PRIu32 " input intervals to %s\n", recording.count, recording.path);
     } else {

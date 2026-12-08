@@ -201,6 +201,7 @@ static void *run_probe(void *unused) {
     while (advance) {
         if (tas_frame_trace_enabled()) tas_frame_trace_boundary(checkpoint);
         tick = next_boundary();
+        tas_keyboard_end_interval();
         checkpoint++;
         LOG("[tas] checkpoint %" PRIu64 " tick %" PRIu64 "\n", checkpoint, tick);
         renderer_audit_checkpoint(checkpoint);

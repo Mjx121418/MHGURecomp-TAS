@@ -65,10 +65,14 @@ def movie_checkpoints(movie, prefix):
     with movie.open("rb") as stream:
         header = stream.read(16)
     if len(header) != 16:
-        raise ValueError(f"Missing MHGUTAS1 header in {movie}")
-    magic, intervals, reserved = struct.unpack("<8sII", header)
-    if magic != b"MHGUTAS1" or reserved or not intervals or movie.stat().st_size != 16 + 24 * intervals:
-        raise ValueError(f"Invalid MHGUTAS1 movie {movie}")
+        raise ValueError(f"Missing input header in {movie}")
+    magic, intervals, event_bytes = struct.unpack("<8sII", header)
+    size = movie.stat().st_size
+    valid = (magic == b"MHGUTAS1" and event_bytes == 0) or (
+        magic == b"MHGUINP2" and event_bytes >= 16 and size <= 64 << 20
+    )
+    if not valid or not intervals or size != 16 + 24 * intervals + event_bytes:
+        raise ValueError(f"Invalid input stream {movie}")
     if prefix is not None and not 1 <= prefix <= intervals + 1:
         raise ValueError(f"--checkpoints must be in [1, {intervals + 1}] for this movie")
     return intervals + 1 if prefix is None else prefix
@@ -249,7 +253,7 @@ def main():
     parser.add_argument("--exe", type=Path, default=ROOT / "build/mhgurecomp")
     parser.add_argument("--game-lib", type=Path, help="defaults to the game library beside the executable")
     parser.add_argument("--data", type=Path, required=True, help="game dump with exefs and romfs")
-    parser.add_argument("--movie", type=Path, required=True, help="binary MHGUTAS1 input movie")
+    parser.add_argument("--movie", type=Path, required=True, help="raw binary TAS input stream")
     parser.add_argument("--save", type=Path, required=True, help="initial save directory containing save_0")
     parser.add_argument("--config", type=Path, required=True, help="initial settings file")
     parser.add_argument("--output", type=Path, required=True, help="new directory for the qualification evidence")

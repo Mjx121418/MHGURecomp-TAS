@@ -10,6 +10,7 @@ private enum Command: UInt8 {
     case saveState, loadState
     case recordFromHere = 13
     case movieStart = 15
+    case keyboard = 16
 }
 
 private enum Reply: UInt8 {
@@ -139,6 +140,18 @@ public final class TASConnection {
         try expectOK(.input, input.encode())
     }
 
+    public func setKeyboard(prompt: UInt32, action: SoftwareKeyboardAction?, text: String) throws {
+        let bytes = action == .change || action == .confirm ? Data(text.utf8) : Data()
+        guard prompt != 0, bytes.count < 2000, !bytes.contains(where: { $0 < 0x20 || $0 == 0x7f }) else {
+            throw ProtocolError.rejected("Use up to 1,999 bytes of text without line breaks or control characters.")
+        }
+        var payload = Data()
+        payload.appendBigEndian(prompt)
+        payload.append(action?.rawValue ?? 0)
+        payload.append(bytes)
+        try expectOK(.keyboard, payload)
+    }
+
     public func saveState(to url: URL) throws { try transferState(.saveState, url) }
     public func loadState(from url: URL) throws { try transferState(.loadState, url) }
 
@@ -164,7 +177,7 @@ public final class TASConnection {
     public func exportMovie() throws -> Data {
         let (kind, body) = try exchange(.export)
         guard kind == .movie else {
-            throw ProtocolError.invalidMessage("Expected an MHGUTAS1 movie.")
+            throw ProtocolError.invalidMessage("Expected a movie input stream.")
         }
         _ = try InputMovie.intervalCount(header: body.prefix(16), byteCount: UInt64(body.count))
         return body

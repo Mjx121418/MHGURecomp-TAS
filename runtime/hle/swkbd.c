@@ -10,6 +10,8 @@
 #include <string.h>
 
 #include "../hle.h"
+#include "../tas/kernel.h"
+#include "../tas/keyboard.h"
 #include "../textinput.h"
 
 // nn::swkbd::ShowKeyboard(String *out, const ShowKeyboardArg &) -> Result. String = {void *ptr; size_t size}.
@@ -29,7 +31,7 @@ HLE_FUNC("_ZN2nn5swkbd27GetRequiredStringBufferSizeEv", swkbd_string_size) { RET
 
 // ---- inline keyboard: callbacks the game set, called from Calc on its own thread
 static uint32_t cb_init_done, cb_cancel, cb_enter, cb_changed, cb_moved, cb_released, init_pending;
-// Set/UnsetUserWordInfo: the keyboard takes the word list (the player's earlier entries, as suggestions) and hands the
+// SetUserWordInfo: the keyboard takes the word list (the player's earlier entries, as suggestions) and hands the
 // buffer back with the released-user-word-info callback, from Calc. The game waits for it before the keyboard appears
 // (the item set names of a character with earlier entries: without it, a 15 s dimmed screen and no keyboard).
 static int words_pending;
@@ -49,13 +51,12 @@ HLE_FUNC("_ZN2nn5swkbd14InlineKeyboard31SetReleasedUserWordInfoCallbackEPFvvE", 
 // The callbacks' argument (Changed/DecidedEnter/MovedCursor ArgUtf8, as the game reads them): the text at +0 (up to
 // 0x7d4 bytes), its length in characters at +0x7d4, then the cursor position (+0x7d8; ChangedString also has the
 // dictionary range there: given the cursor too).
-#define ARG_TEXT_MAX 0x7d0
 static uint32_t cb_arg_address;
 static uint32_t cb_arg(const char *text, int chars) {
     if (!cb_arg_address) cb_arg_address = hle_alloc(0x800);
     uint32_t arg = cb_arg_address;
     memset(G2H(arg), 0, 0x800);
-    snprintf((char *)G2H(arg), ARG_TEXT_MAX, "%s", text);
+    snprintf((char *)G2H(arg), TEXTINPUT_CAPACITY, "%s", text);
     ST32(arg + 0x7d4, (uint32_t)chars);
     for (uint32_t o = 0x7d8; o <= 0x7e0; o += 4) ST32(o + arg, (uint32_t)chars);
     return arg;
@@ -70,7 +71,7 @@ static void callback(Cpu *c, uint32_t fn, uint32_t arg) {
 // Calc returns the keyboard's state (as the applet reports it): 0 not initialized, 1 ready and hidden, 3 shown. The
 // game's keyboard driver waits for 1 after a text entry (its "closed" step).
 static int ik_state;
-static char ik_initial[ARG_TEXT_MAX + 4];
+static char ik_initial[TEXTINPUT_CAPACITY];
 static int ik_auto;  // MHGU_NAME / MHGU_INLINE_CANCEL: answered on the second Calc after Appear
 HLE_FUNC("_ZN2nn5swkbd14InlineKeyboard4CalcEv", ik_calc) {
     uint32_t saved[4] = {c->r[0], c->r[1], c->r[2], c->r[3]};
@@ -84,8 +85,10 @@ HLE_FUNC("_ZN2nn5swkbd14InlineKeyboard4CalcEv", ik_calc) {
         ik_auto = 0;
         ik_state = 1;
     } else if (ik_state == 3 && !ik_auto) {
-        static char text[ARG_TEXT_MAX + 4];
-        int chars, ev = textinput_poll(text, sizeof text, &chars);
+        static char text[TEXTINPUT_CAPACITY];
+        int chars;
+        int ev = tas_kernel_enabled() ? tas_keyboard_poll(text, sizeof text, &chars)
+                                      : textinput_poll(text, sizeof text, &chars);
         if (ev == TI_CHANGED) {
             uint32_t arg = cb_arg(text, chars);
             callback(c, cb_changed, arg);
@@ -115,7 +118,7 @@ HLE_FUNC("_ZN2nn5swkbd14InlineKeyboard6AppearERKNS0_9AppearArgE", ik_appear) {
     for (int i = 0; i < 0x30; i++) snprintf(hex + 3 * i, 4, " %02x", LD8(a + (uint32_t)i));
     LOG("[swkbd] inline keyboard shown (frame %llu), AppearArg%s\n", (unsigned long long)g_present_count, hex);
     ik_state = 3;
-    ik_auto = getenv("MHGU_NAME") || getenv("MHGU_INLINE_CANCEL") ? 1 : 0;
+    ik_auto = !tas_kernel_enabled() && (getenv("MHGU_NAME") || getenv("MHGU_INLINE_CANCEL"));
     if (!ik_auto) textinput_begin(ik_initial, max);
 }
 HLE_FUNC("_ZN2nn5swkbd14InlineKeyboard9DisappearEv", ik_disappear) {
@@ -133,6 +136,7 @@ HLE_FUNC("_ZN2nn5swkbd14InlineKeyboard12SetInputTextERKNS0_9InputTextE", ik_inpu
         uint32_t u = LD16(a + 2 * i);
         if (!u) break;
         if (u >= 0xD800 && u < 0xDC00) {  // a surrogate pair
+            if (i == 499) break;
             uint32_t lo = LD16(a + 2 * i + 2);
             if (lo < 0xDC00 || lo >= 0xE000) break;
             u = 0x10000 + ((u - 0xD800) << 10) + (lo - 0xDC00);
@@ -147,7 +151,7 @@ HLE_FUNC("_ZN2nn5swkbd14InlineKeyboard12SetInputTextERKNS0_9InputTextE", ik_inpu
                                   b[2] = (uint8_t)(0x80 | (u & 0x3F)), 3)
                  : (b[0] = (uint8_t)(0xF0 | u >> 18), b[1] = (uint8_t)(0x80 | (u >> 12 & 0x3F)),
                     b[2] = (uint8_t)(0x80 | (u >> 6 & 0x3F)), b[3] = (uint8_t)(0x80 | (u & 0x3F)), 4);
-        if (n + k > ARG_TEXT_MAX) break;
+        if (n + k >= sizeof ik_initial) break;
         memcpy(ik_initial + n, b, k);
         n += k;
     }
@@ -163,7 +167,8 @@ HLE_FUNC("_ZN2nn5swkbd14InlineKeyboard15SetUserWordInfoERKNS0_12UserWordInfoE", 
     words_pending = 1;
     LOG("[swkbd] user word info set (released on the next Calc)\n");
 }
-HLE_FUNC("_ZN2nn5swkbd14InlineKeyboard17UnsetUserWordInfoEv", ik_unwords) { (void)c; words_pending = 1; }
+// The buffer was released after SetUserWordInfo. A second release callback would reopen the closed prompt.
+HLE_FUNC("_ZN2nn5swkbd14InlineKeyboard17UnsetUserWordInfoEv", ik_unwords) { (void)c; }
 HLE_FUNC("_ZN2nn5swkbd14InlineKeyboard25GetImageMemoryRequirementEPjS2_", ik_image_req) {
     if (ARG(1)) ST32(ARG(1), 0x10000);
     if (ARG(2)) ST32(ARG(2), 0x1000);

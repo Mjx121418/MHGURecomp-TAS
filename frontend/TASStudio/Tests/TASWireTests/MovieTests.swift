@@ -57,6 +57,28 @@ final class MovieTests: XCTestCase {
         XCTAssertThrowsError(try MovieStart(vmReply: reply.dropLast()))
     }
 
+    func testKeyboardStreamInMovie() throws {
+        let work = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: work, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: work) }
+
+        let text = Data("狩人".utf8)
+        var input = Data("MHGUINP2".utf8)
+        input.appendLittleEndian(UInt32(1))
+        input.appendLittleEndian(UInt32(16 + text.count))
+        input.append(Data(count: 24))
+        for value in [0, 1, UInt32(SoftwareKeyboardAction.confirm.rawValue), UInt32(text.count)] {
+            input.appendLittleEndian(value)
+        }
+        input.append(text)
+        let movie = work.appendingPathComponent("recording.bin")
+        let start = try MovieStart(epoch: MovieStart.defaultEpoch)
+        try InputMovie.wrap(input, start: start).write(to: movie)
+        XCTAssertEqual(try InputMovie.intervalCount(at: movie), 1)
+        XCTAssertEqual(try Data(contentsOf: InputMovie.prepareReplay(at: movie, in: work).input), input)
+        XCTAssertThrowsError(try InputMovie.wrap(input.dropLast(), start: start))
+    }
+
     func testLegacyMovieAndInvalidContainerLength() throws {
         let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: file) }

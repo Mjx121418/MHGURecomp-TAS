@@ -335,7 +335,7 @@ private final class Session {
                     guard guest.vm.state == .running else { throw error }
                     reply = .error(error)
                 }
-            case 1...Packet.stop, Packet.movieStart:
+            case 1...Packet.stop, Packet.movieStart, Packet.keyboard:
                 reply = try await guest.exchange(request)
             default:
                 reply = .error(LauncherError("Unknown TAS frontend command."))

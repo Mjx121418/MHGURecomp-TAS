@@ -1,4 +1,5 @@
 import SwiftUI
+import TASWire
 
 @MainActor
 struct ControllerView: View {
@@ -20,6 +21,10 @@ struct ControllerView: View {
                 }
             }
             .frame(maxWidth: .infinity)
+
+            let prompt = model.session?.inspection?.keyboard
+            SoftwareKeyboardView(model: model, prompt: prompt)
+                .id([model.stateLoadCount, UInt64(prompt?.id ?? 0)])
 
             Text("Click buttons to press or release them. Drag a stick or type X/Y and press Return. WASD moves the left stick. J/K/U/I are A/B/X/Y.")
                 .font(.caption)
@@ -94,6 +99,71 @@ struct ControllerView: View {
                 .labelsHidden()
         }
         .controlSize(.small)
+    }
+}
+
+@MainActor
+private struct SoftwareKeyboardView: View {
+    @ObservedObject var model: StudioModel
+    let prompt: CheckpointState.KeyboardPrompt?
+    @State private var draft = ""
+    @FocusState private var editing: Bool
+
+    private var selection: SoftwareKeyboardAction? {
+        guard let queued = model.session?.queuedKeyboard, queued.prompt == prompt?.id else { return nil }
+        return queued.action
+    }
+
+    private var validText: Bool {
+        let maxChars = prompt?.maxChars ?? 0
+        return (maxChars == 0 || draft.unicodeScalars.count <= maxChars) &&
+            draft.utf8.count < 2000 && !draft.utf8.contains { $0 < 0x20 || $0 == 0x7f }
+    }
+
+    private var textLimitHelp: String {
+        if let maxChars = prompt?.maxChars, maxChars > 0 {
+            return "Use up to \(maxChars) characters and 1,999 UTF-8 bytes on one line."
+        }
+        return "Use up to 1,999 UTF-8 bytes on one line."
+    }
+
+    var body: some View {
+        let invalidText = model.canUseSoftwareKeyboard && !validText
+        HStack(spacing: 6) {
+            let field = Binding(get: { model.session?.live == true ? draft : (prompt?.text ?? "") },
+                                set: { draft = $0 })
+            TextField("Software keyboard", text: field)
+                .focused($editing)
+                .onSubmit { select(.confirm) }
+                .overlay {
+                    if invalidText {
+                        RoundedRectangle(cornerRadius: 4).strokeBorder(Color.orange)
+                            .allowsHitTesting(false)
+                    }
+                }
+                .accessibilityHint(invalidText ? textLimitHelp : "")
+            action("Set Text", .change)
+            action("Confirm", .confirm)
+            action("Cancel", .cancel)
+        }
+        .disabled(!model.canUseSoftwareKeyboard)
+        .task(id: prompt?.text) {
+            if !editing { draft = prompt?.text ?? "" }
+        }
+    }
+
+    private func action(_ title: String, _ action: SoftwareKeyboardAction) -> some View {
+        let selected = Binding(get: { selection == action },
+                               set: { select($0 ? action : nil) })
+        return Toggle(title, isOn: selected)
+            .toggleStyle(ControllerButtonStyle(width: 72, height: 30, held: false))
+            .disabled(action != .cancel && !validText && selection != action)
+    }
+
+    private func select(_ action: SoftwareKeyboardAction?) {
+        guard let prompt, action == nil || action == .cancel || validText else { return }
+        editing = false
+        model.setSoftwareKeyboard(action, text: draft, prompt: prompt.id)
     }
 }
 

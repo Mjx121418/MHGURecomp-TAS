@@ -17,6 +17,7 @@ static ControlMode mode = STARTING;
 static TasControlCommand pending;
 static uint64_t step_frames, target;
 static InputPacket live_input, requested_input;
+static TasKeyboardInput keyboard_input, eligible_keyboard;
 static uint64_t run_start_tick, run_start_ns;
 static uint64_t current_checkpoint, checkpoint_limit;
 static const char *save_path, *save_error;
@@ -34,6 +35,30 @@ void tas_control_set_input(InputPacket input) {
     pthread_mutex_lock(&lock);
     live_input = input;
     pthread_mutex_unlock(&lock);
+}
+
+const char *tas_control_set_keyboard(const TasKeyboardInput *input) {
+    pthread_mutex_lock(&lock);
+    const char *error = NULL;
+    if (!live_mode || (mode != PAUSED && mode != RUNNING) || pending != TAS_CONTROL_NONE || save_path)
+        error = "Keyboard input is available while a live session is paused or running.";
+    else if (!textinput_accepts(input->prompt, input->event, input->text))
+        error = "The keyboard prompt closed or the text exceeds its limits.";
+    else
+        keyboard_input = *input;
+    pthread_mutex_unlock(&lock);
+    return error;
+}
+
+bool tas_control_take_keyboard(TasKeyboardInput *input) {
+    pthread_mutex_lock(&lock);
+    bool available = eligible_keyboard.event != TI_NONE;
+    if (available) {
+        *input = eligible_keyboard;
+        eligible_keyboard.event = TI_NONE;
+    }
+    pthread_mutex_unlock(&lock);
+    return available;
 }
 
 bool tas_control_request(TasControlCommand command, uint64_t frames) {
@@ -63,8 +88,10 @@ bool tas_control_request(TasControlCommand command, uint64_t frames) {
 TasControlStatus tas_control_status(void) {
     static const char *const names[] = {"starting", "paused", "running", "stepping", "finished"};
     pthread_mutex_lock(&lock);
+    const TasKeyboardInput *keyboard = keyboard_input.prompt ? &keyboard_input : &eligible_keyboard;
     TasControlStatus result = {names[mode], current_checkpoint, checkpoint_limit,
-                               pending != TAS_CONTROL_NONE || save_path != NULL, live_mode, live_input};
+                               pending != TAS_CONTROL_NONE || save_path != NULL, live_mode, live_input,
+                               keyboard->prompt, keyboard->event};
     pthread_mutex_unlock(&lock);
     return result;
 }
@@ -181,7 +208,14 @@ bool tas_control_advance(uint64_t checkpoint, uint64_t tick, InputPacket *input,
         if (mode != PAUSED) {
             // Use the request's packet for each stepped frame and the first resumed frame.
             *live = live_mode;
-            if (live_mode) *input = mode == STEPPING || command == TAS_CONTROL_RESUME ? requested_input : live_input;
+            if (live_mode) {
+                *input = mode == STEPPING || command == TAS_CONTROL_RESUME ? requested_input : live_input;
+                if (keyboard_input.prompt) {
+                    eligible_keyboard = keyboard_input;
+                    keyboard_input.prompt = 0;
+                }
+                tas_keyboard_begin_live(checkpoint - 1);
+            }
             pthread_mutex_unlock(&lock);
             return true;
         }

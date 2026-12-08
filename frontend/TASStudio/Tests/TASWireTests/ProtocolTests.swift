@@ -35,7 +35,7 @@ final class ProtocolTests: XCTestCase {
     func testCheckpointState() throws {
         let data = Data("""
             {"mode":"paused","checkpoint":3,"limit":4,"pending":false,"live":true,
-             "canExport":true,"buttons":1,"sticks":[-50,0,0,50],
+             "canExport":true,"buttons":1,"sticks":[-50,0,0,50],"queuedKeyboard":{"prompt":7,"action":2},
              "inspection":{"index":3,"tick":1280000,"quest_number":425,
                            "players":null,"enemies":[null,{"readable":true,"hp_bits":1350}]}}
             """.utf8)
@@ -44,7 +44,10 @@ final class ProtocolTests: XCTestCase {
         XCTAssertFalse(state.canUseSavestates)
         XCTAssertEqual(state.inspection?.questNumber, 425)
         XCTAssertEqual(state.inspection?.enemies?[1]?.hpBits, 1350)
+        XCTAssertEqual(state.queuedKeyboard?.prompt, 7)
+        XCTAssertEqual(state.queuedKeyboard?.action, .confirm)
         XCTAssertNil(state.inspection?.appliedInput)
+        XCTAssertNil(state.inspection?.keyboard)
         XCTAssertNil(state.inspection?.enemies?[1]?.maxHp)
 
         var vm = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
@@ -61,6 +64,7 @@ final class ProtocolTests: XCTestCase {
             {"index":3,"tick":1280000,"local_slot":0,
              "applied_input":{"interval":1,"buttons":2,"sticks":[-50,0,0,50]},
              "rng_draws":{"game":1,"global":43},
+             "keyboard":{"id":14,"max_chars":10,"text":"Mizué"},
              "players":[{"readable":true,"lifetime":1,"hp_bits":100,"motion_rate_bits":1065353216,
                          "melee_attack":{"number":2,"motion_value":30,"opens_in_bits":0,"active_time_bits":1065353216},
                          "command_table":{"table_id":2004,"active":true,"frame_step_bits":[0,1065353216],
@@ -73,6 +77,9 @@ final class ProtocolTests: XCTestCase {
         XCTAssertEqual(inspection.appliedInput?.interval, 1)
         XCTAssertEqual(inspection.appliedInput?.sticks, [-50, 0, 0, 50])
         XCTAssertEqual(inspection.rngDraws?.global, 43)
+        XCTAssertEqual(inspection.keyboard?.id, 14)
+        XCTAssertEqual(inspection.keyboard?.maxChars, 10)
+        XCTAssertEqual(inspection.keyboard?.text, "Mizué")
         let hunter = try XCTUnwrap(inspection.players?.first.flatMap { $0 })
         XCTAssertEqual(hunter.hpBits, 100)
         XCTAssertEqual(hunter.motionRateBits.map(Float.init(bitPattern:)), 1)

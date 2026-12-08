@@ -3,6 +3,7 @@
 
 #include "../rt.h"
 #include "../hle/input.h"
+#include "keyboard.h"
 #include "trace.h"
 
 static FILE *trace;
@@ -257,6 +258,7 @@ static void write_checkpoint(FILE *out, uint64_t index, uint64_t tick, bool insp
     uint8_t town;
     bool in_quest = false;
     if (inspection) {
+        tas_keyboard_write_inspection(out);
         if (read_guest(control, 0x30, &local_slot, sizeof local_slot) && local_slot < PLAYER_SLOTS)
             fprintf(out, ",\"local_slot\":%" PRIu32, local_slot);
         in_quest = read_guest(control, 0x4c, &town, sizeof town) && town == UINT8_MAX;

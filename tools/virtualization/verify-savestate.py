@@ -74,7 +74,7 @@ class Session:
 
     def movie_hash(self):
         _, movie = self.exchange(7, expected=(0x84,))
-        if len(movie) < 16 or movie[:8] != b"MHGUTAS1":
+        if len(movie) < 16 or movie[:8] not in (b"MHGUTAS1", b"MHGUINP2"):
             raise ValueError("Invalid recorded movie")
         return hashlib.sha256(movie).hexdigest()
 

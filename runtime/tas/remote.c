@@ -26,10 +26,11 @@
 // See docs/TAS-FRONTEND-PROTOCOL.md. One socket worker owns all transport I/O.
 enum { CMD_STATE = 1, CMD_FRAME, CMD_PAUSE, CMD_RESUME, CMD_STEP, CMD_INPUT, CMD_EXPORT, CMD_STOP };
 enum { CMD_NATIVE_SAVE = 9, CMD_SNAPSHOT_READY = 11, CMD_STARTING_SAVE = 12, CMD_RECORD_FROM_HERE = 13,
-       CMD_STARTING_EPOCH = 14, CMD_MOVIE_START = 15, VM_PORT = 4053 };
+       CMD_STARTING_EPOCH = 14, CMD_MOVIE_START = 15, CMD_KEYBOARD = 16, VM_PORT = 4053 };
 enum { REPLY_OK = 0x80, REPLY_ERROR, REPLY_STATE, REPLY_FRAME, REPLY_MOVIE, REPLY_MOVIE_START };
-enum { FRAME_HEADER = 17, FRAME_WIDTH = 960, FRAME_MAX_BYTES = 32 << 20, CHECKPOINT_MAX_BYTES = 16384 };
+enum { FRAME_HEADER = 17, FRAME_WIDTH = 960, FRAME_MAX_BYTES = 32 << 20, CHECKPOINT_MAX_BYTES = 32768 };
 enum { VM_WRITE_CHUNK = 16 << 10, STATE_PATH_BYTES = 4096 };
+enum { KEYBOARD_HEADER_BYTES = 5, KEYBOARD_MAX_BYTES = KEYBOARD_HEADER_BYTES + TEXTINPUT_CAPACITY - 1 };
 static const char wire_magic[] = "MHGUTAS1-UI";
 
 static bool enabled, vm_transport;
@@ -205,20 +206,23 @@ static bool fail(int socket_fd, const char *message) {
 
 static bool send_state(int socket_fd) {
     TasControlStatus state = tas_control_status();
-    char inspection[CHECKPOINT_MAX_BYTES], body[CHECKPOINT_MAX_BYTES + 512];
+    char inspection[CHECKPOINT_MAX_BYTES], body[CHECKPOINT_MAX_BYTES + 512], keyboard[72] = "";
+    if (state.keyboard_action != TI_NONE)
+        snprintf(keyboard, sizeof keyboard, ",\"queuedKeyboard\":{\"prompt\":%" PRIu32 ",\"action\":%d}",
+                 state.keyboard_prompt, state.keyboard_action);
     pthread_mutex_lock(&snapshots);
     memcpy(inspection, checkpoint_json, strlen(checkpoint_json) + 1);
     pthread_mutex_unlock(&snapshots);
     int n = snprintf(body, sizeof body,
                      "{\"mode\":\"%s\",\"checkpoint\":%" PRIu64 ",\"limit\":%" PRIu64
                      ",\"pending\":%s,\"live\":%s,\"canExport\":%s,"
-                     "\"buttons\":%" PRIu64 ",\"sticks\":[%d,%d,%d,%d],\"inspection\":%s%s%s}",
+                     "\"buttons\":%" PRIu64 ",\"sticks\":[%d,%d,%d,%d],\"inspection\":%s%s%s%s}",
                      state.mode, state.checkpoint, state.limit == UINT64_MAX ? 0 : state.limit,
                      state.pending ? "true" : "false", state.live ? "true" : "false",
                      tas_input_can_export() ? "true" : "false", state.input.buttons,
                      state.input.sticks[0], state.input.sticks[1], state.input.sticks[2], state.input.sticks[3], inspection,
                      vm_transport || tas_boot_frontend_state() ? ",\"supportsSavestates\":true" : "",
-                     !vm_transport && !state.live ? ",\"supportsReplayRecording\":true" : "");
+                     !vm_transport && !state.live ? ",\"supportsReplayRecording\":true" : "", keyboard);
     if (n < 0 || (size_t)n >= sizeof body) return fail(socket_fd, "Could not serialize the checkpoint.");
     return reply(socket_fd, REPLY_STATE, body, (uint32_t)n);
 }
@@ -262,7 +266,18 @@ static bool set_input(int socket_fd, const uint8_t *data) {
     return reply(socket_fd, REPLY_OK, NULL, 0);
 }
 
+static bool set_keyboard(int socket_fd, const uint8_t *data, uint32_t size) {
+    if (size < KEYBOARD_HEADER_BYTES || size > KEYBOARD_MAX_BYTES || !get_u32(data) ||
+        memchr(data + KEYBOARD_HEADER_BYTES, 0, size - KEYBOARD_HEADER_BYTES))
+        return fail(socket_fd, "Invalid software keyboard input.");
+    TasKeyboardInput input = {.prompt = get_u32(data), .event = data[4]};
+    memcpy(input.text, data + KEYBOARD_HEADER_BYTES, size - KEYBOARD_HEADER_BYTES);
+    const char *error = tas_control_set_keyboard(&input);
+    return error ? fail(socket_fd, error) : reply(socket_fd, REPLY_OK, NULL, 0);
+}
+
 static bool command(int socket_fd, uint8_t kind, uint32_t size, const uint8_t *data) {
+    if (kind == CMD_KEYBOARD) return set_keyboard(socket_fd, data, size);
     if (kind == CMD_MOVIE_START && !size) {
         if (!vm_transport) return reply(socket_fd, REPLY_OK, NULL, 0);
         if (!vm_movie_start) return fail(socket_fd, "Could not capture the VM's starting save.");
@@ -330,7 +345,8 @@ static bool serve_request(int socket_fd) {
     uint8_t header[5], data[STATE_PATH_BYTES];
     if (!read_exact(socket_fd, header, sizeof header)) return false;
     uint32_t size = get_u32(header + 1);
-    uint32_t max = header[0] == CMD_NATIVE_SAVE ? STATE_PATH_BYTES : 10;
+    uint32_t max = header[0] == CMD_NATIVE_SAVE ? STATE_PATH_BYTES :
+                   header[0] == CMD_KEYBOARD ? KEYBOARD_MAX_BYTES : 10;
     return size <= max && read_exact(socket_fd, data, size) && command(socket_fd, header[0], size, data);
 }
 

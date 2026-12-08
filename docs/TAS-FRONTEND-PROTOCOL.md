@@ -45,12 +45,23 @@ runtime process and holds one connection for its lifetime.
 | 10 | Load VM state | UTF-8 absolute directory path, up to 4096 bytes |
 | 13 | Record from the current native replay checkpoint | Empty |
 | 15 | Read boot data for a VM movie | Empty |
+| 16 | Queue or clear inline keyboard input | Prompt ID as u32 big-endian, one action byte (0 clear, 1 change, 2 confirm, 3 cancel), then up to 1,999 UTF-8 bytes without a terminator. Clear and cancel have no text. |
 
 Input uses Switch Npad bits 0–15 and the stick order left X, left Y, right X, right Y.
 Stick values span -32767 to 32767 with Y up. The latest packet becomes eligible at a
 checkpoint. A step command latches that packet for the entire counted step. For explicit
 input and stepping, send the input packet and wait for its acknowledgement before sending
 the step. Scripted sessions take gameplay input from their movie.
+
+The inspection field `keyboard` appears while the game's inline keyboard is open.
+It gives the prompt `id`, current `text`, and `max_chars` (0 means the prompt specifies
+no limit). A live session accepts command 16 for that prompt. Change and confirm carry
+the entire replacement string. During a pause, the most recent action becomes eligible
+on the next Step or Resume. Clear deselects the queued action at the same boundary.
+The top-level status field `queuedKeyboard` gives the selected `prompt` and `action`
+when one is queued. The game consumes the action at its next poll of that prompt.
+A counted step applies the action at most once. Native savestates require the inline
+keyboard to be closed.
 
 Pause and resume acknowledgements confirm the command was accepted. Poll status to see
 when execution reaches the requested state. Export is available while a live session is
@@ -89,19 +100,29 @@ audio deadline. Counted Step is silent. Set `MHGU_NO_AUDIO=1` to mute playback.
 | 129 | Command rejected, UTF-8 explanation. |
 | 130 | JSON session status and checkpoint inspection values. |
 | 131 | Preview frame. |
-| 132 | Binary MHGUTAS1 input movie. |
+| 132 | Binary `MHGUTAS1` or `MHGUINP2` input stream. |
 | 133 | VM movie boot data. Initial UTC epoch as a u64 and file sizes as two u32s, all big-endian. The original `system` and `system_backup` bytes follow in that order. A zero size means the file was absent. |
 
 TAS Studio packages the input stream with the initial time and save on export.
 `MHGUTAS2` files start with the eight-byte magic and two little-endian u32 section
-lengths. The starting data section comes first, followed by the complete
-`MHGUTAS1` input stream. The starting data starts with `MHGUINI1`, a little-endian
+lengths. The starting data section comes first, followed by the complete input
+stream. The starting data starts with `MHGUINI1`, a little-endian
 u64 epoch, and little-endian u32 sizes of `system` and `system_backup`. A u32 flag
 and four bytes follow. With flag 0 those bytes are zero and the zlib-compressed
 payload contains the two files in order. With flag 1 the files match outside
 offsets `0x14` through `0x17`, the four bytes give the backup's entry key and the
 compressed payload stores one copy of `system`. Zero sizes represent absent
 files. An entirely empty save has no compressed payload.
+
+An input stream starts with its eight-byte magic and two little-endian u32s. The
+first u32 is the controller interval count. The second is zero for `MHGUTAS1` and
+gives the appended keyboard section length in bytes for `MHGUINP2`. Each 24-byte
+controller packet contains u64 buttons and four i32 stick values in little-endian order.
+Each appended keyboard event has four little-endian u32s. These give the zero-based
+interval, the one-based inline keyboard poll within that interval, the command 16
+action code, and the UTF-8 byte count. The text bytes follow. Playback delivers each
+event at its recorded poll. Recording from a replay or restoring a native savestate
+keeps the keyboard events from the already applied intervals.
 
 Status includes the controller mode, current checkpoint, optional checkpoint limit (0 for
 unlimited), pending command flag, live-input flag, export availability, selected buttons

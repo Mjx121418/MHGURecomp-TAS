@@ -26,6 +26,7 @@ final class StudioModel: ObservableObject {
     @Published private(set) var active = false
     @Published private(set) var exportingVideo = false
     @Published private(set) var transferringState = false
+    @Published private(set) var stateLoadCount: UInt64 = 0
     @Published private(set) var input = ControllerInput()
     @Published private(set) var latchedButtons: UInt16 = 0
     @Published private(set) var stickValues = [0, 0, 0, 0]
@@ -43,6 +44,12 @@ final class StudioModel: ObservableObject {
     private var awaitingNativeState: NativeStateSlot?
 
     var canUseSavestates: Bool { session?.canUseSavestates == true && !transferringState }
+
+    var canUseSoftwareKeyboard: Bool {
+        guard !transferringState, let session, session.live, !session.pending,
+              session.inspection?.keyboard != nil else { return false }
+        return session.mode == .paused || session.mode == .running
+    }
 
     func openInitialPath() {
         guard !openedInitial else { return }
@@ -155,6 +162,11 @@ final class StudioModel: ObservableObject {
         driver.send { try $0.step(count) }
     }
 
+    func setSoftwareKeyboard(_ action: SoftwareKeyboardAction?, text: String, prompt: UInt32) {
+        guard canUseSoftwareKeyboard, session?.inspection?.keyboard?.id == prompt else { return }
+        driver.send { try $0.setKeyboard(prompt: prompt, action: action, text: text) }
+    }
+
     func stop(completion: (() -> Void)? = nil) {
         restartingNative = false
         driver.stop(completion: completion)
@@ -223,6 +235,7 @@ final class StudioModel: ObservableObject {
             self.transferringState = false
             guard case let .success(restored) = result else { return }
             if let restored {
+                self.stateLoadCount &+= 1
                 self.previousInspection = nil
                 self.session = restored
                 self.preview = nil
