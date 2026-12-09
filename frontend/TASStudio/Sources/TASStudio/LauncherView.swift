@@ -72,27 +72,28 @@ struct LauncherView: View {
                     path("Game Executable", $options.executable)
                     path("Game Data", $options.gameData, selection: .directory, fallback: "Next to the game executable")
                     if options.nativeAction == .replay {
-                        path("Input Movie", $options.movie)
+                        path("Input Movie (TAS2)", $options.movie)
                         TextField(options.exportVideo ? "Replay Frames" : "Pause After Frames",
                                   text: $options.replayFrames, prompt: Text("End of movie"))
                             .accessibilityHint(options.exportVideo ? "Leave blank to export the entire movie." :
                                                "Enter 0 to pause before applying any recorded input.")
                         Toggle("Export MP4", isOn: $options.exportVideo)
+                    } else {
+                        nativeStartingOptions
                     }
-                    nativeStartingOptions(replaying: options.nativeAction == .replay)
                 case .nativeState:
                     path("Game Executable", $options.stateExecutable)
                         .help("Choose the Vulkan build compiled with TAS_CONTINUATIONS=1.")
                     path("Game Data", $options.stateGameData, selection: .directory, fallback: "Next to the game executable")
-                    if options.nativeStateAction == .restore {
+                    switch options.nativeStateAction {
+                    case .restore:
                         path("State Folder", $options.nativeState, selection: .directory)
-                    } else {
-                        if options.nativeStateAction == .replay {
-                            path("Input Movie", $options.movie)
-                            TextField("Pause After Frames", text: $options.replayFrames, prompt: Text("End of movie"))
-                                .accessibilityHint("Enter 0 to pause before applying any recorded input.")
-                        }
-                        nativeStartingOptions(replaying: options.nativeStateAction == .replay)
+                    case .replay:
+                        path("Input Movie (TAS2)", $options.movie)
+                        TextField("Pause After Frames", text: $options.replayFrames, prompt: Text("End of movie"))
+                            .accessibilityHint("Enter 0 to pause before applying any recorded input.")
+                    case .record:
+                        nativeStartingOptions
                     }
 
                 }
@@ -155,14 +156,10 @@ struct LauncherView: View {
     }
 
     @ViewBuilder
-    private func nativeStartingOptions(replaying: Bool) -> some View {
-        if replaying, let movie = options.movie, (try? InputMovie.hasStartingData(at: movie)) == true {
-            LabeledContent("Starting Save and Time", value: "From movie")
-        } else {
-            path("Starting Save", $options.nativeSave, selection: .save, fallback: "Empty save")
-                .help("Choose the save folder or select its system file.")
-            initialTimeField
-        }
+    private var nativeStartingOptions: some View {
+        path("Starting Save", $options.nativeSave, selection: .save, fallback: "Empty save")
+            .help("Choose the save folder or select its system file.")
+        initialTimeField
     }
 
     private func initialEpoch() throws -> Int64 {
@@ -180,7 +177,7 @@ struct LauncherView: View {
             var environment = ProcessInfo.processInfo.environment
             for key in ["MHGU_TAS_INPUT_SCRIPT", "MHGU_TAS_RECORD_INPUT", "MHGU_TAS_BOOT_CHECKPOINTS",
                         "MHGU_TAS_VIDEO", "MHGU_TAS_NATIVE_STATE", "MHGU_TAS_LOAD_STATE", "MHGU_TAS_SAVE_STATE",
-                        "MHGU_TAS_SAVE_CHECKPOINT", "MHGU_TAS_FRAME_TRACE", "MHGU_TAS_UNIX_EPOCH"] {
+                        "MHGU_TAS_SAVE_CHECKPOINT", "MHGU_TAS_FRAME_TRACE", "MHGU_TAS_UNIX_EPOCH", "MHGU_SAVE_DIR"] {
                 environment.removeValue(forKey: key)
             }
             let states = options.backend == .nativeState
@@ -196,11 +193,6 @@ struct LauncherView: View {
             }
             let replay = states ? options.nativeStateAction == .replay : options.nativeAction == .replay
             let inputMovie = replay ? try require(options.movie, "an input movie") : nil
-            let embedded = try inputMovie.map(InputMovie.hasStartingData) ?? false
-            if !embedded {
-                environment["MHGU_SAVE_DIR"] = try startingSave(options.nativeSave)
-                environment["MHGU_TAS_UNIX_EPOCH"] = String(try initialEpoch())
-            }
             var video: VideoOutput?
             if let movie = inputMovie {
                 let count = try InputMovie.intervalCount(at: movie)
@@ -218,6 +210,9 @@ struct LauncherView: View {
                     }
                     video = try VideoOutput(destination: destination, environment: environment)
                 }
+            } else {
+                environment["MHGU_SAVE_DIR"] = try startingSave(options.nativeSave)
+                environment["MHGU_TAS_UNIX_EPOCH"] = String(try initialEpoch())
             }
             model.launch(executable, environment: environment, isolateSave: true, startReplay: replay, video: video)
         } catch {

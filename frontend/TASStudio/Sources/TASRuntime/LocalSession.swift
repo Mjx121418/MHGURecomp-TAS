@@ -41,7 +41,8 @@ package final class LocalSession {
                 child.currentDirectoryURL = executable.deletingLastPathComponent()
                 var environment = environment
                 nativeSavestates = environment["MHGU_TAS_NATIVE_STATE"] == "1"
-                if isolateSave || nativeState != nil {
+                let sourceMovie = environment["MHGU_TAS_INPUT_SCRIPT"]
+                if isolateSave || nativeState != nil || sourceMovie != nil {
                     let files = FileManager.default
                     let work = files.temporaryDirectory.appendingPathComponent("MHGUTAS-\(UUID())", isDirectory: true)
                     try files.createDirectory(at: work, withIntermediateDirectories: false,
@@ -56,15 +57,12 @@ package final class LocalSession {
                         environment.removeValue(forKey: "MHGU_TAS_BOOT_CHECKPOINTS")
                         environment.removeValue(forKey: "MHGU_TAS_REPLAY_TRACE")
                     } else {
-                        var embedded: MovieStart?
-                        if let sourceMovie = environment["MHGU_TAS_INPUT_SCRIPT"] {
+                        let start: MovieStart
+                        if let sourceMovie {
                             let replay = try InputMovie.prepareReplay(at: URL(fileURLWithPath: sourceMovie), in: work)
                             environment["MHGU_TAS_INPUT_SCRIPT"] = replay.input.path
-                            embedded = replay.start
-                        }
-                        let start: MovieStart
-                        if let embedded { start = embedded }
-                        else {
+                            start = replay.start
+                        } else {
                             let epoch: Int64
                             if let value = environment["MHGU_TAS_UNIX_EPOCH"] {
                                 guard let seconds = Int64(value) else {
@@ -164,15 +162,17 @@ package final class LocalSession {
         }
     }
 
-    package func exportMovie(to url: URL, completion: @escaping (Bool) -> Void) {
+    package func exportMovie(to url: URL, completion: @escaping () -> Void) {
         queue.async { [self] in
             guard let connection else { return }
             do {
+                guard let movieStart else {
+                    throw ProtocolError.invalidMessage("Movie export requires the session's original starting save and time.")
+                }
                 let input = try connection.exportMovie()
-                let start = movieStart
-                let movie = try start.map { try InputMovie.wrap(input, start: $0) } ?? input
+                let movie = try InputMovie.wrap(input, start: movieStart)
                 try movie.write(to: url, options: .atomic)
-                DispatchQueue.main.async { completion(start != nil) }
+                DispatchQueue.main.async { completion() }
             } catch {
                 emit(.error(error.localizedDescription))
             }

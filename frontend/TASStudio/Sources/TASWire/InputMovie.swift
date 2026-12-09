@@ -10,19 +10,13 @@ public enum InputMovie {
         return try inspect(file).count
     }
 
-    package static func hasStartingData(at url: URL) throws -> Bool {
-        let file = try FileHandle(forReadingFrom: url)
-        defer { try? file.close() }
-        return try inspect(file).startSize > 0
-    }
-
     private static func inspect(_ file: FileHandle) throws -> (count: UInt32, startSize: Int, inputSize: Int) {
         let header = try file.read(upToCount: 16) ?? Data()
-        let bytes = try file.seekToEnd()
-        if header.prefix(8) != containerMagic {
-            return (try intervalCount(header: header, byteCount: bytes), 0, Int(bytes))
+        guard header.prefix(8) == containerMagic else {
+            throw ProtocolError.invalidMessage("Replay requires an MHGUTAS2 movie with an embedded starting save and time.")
         }
         guard header.count == 16 else { throw ProtocolError.invalidMessage("Incomplete MHGUTAS2 header.") }
+        let bytes = try file.seekToEnd()
         let startSize = Int(header.littleEndian(UInt32.self, at: 8))
         let inputSize = Int(header.littleEndian(UInt32.self, at: 12))
         guard (MovieStart.headerSize...MovieStart.encodedLimit).contains(startSize),
@@ -34,12 +28,11 @@ public enum InputMovie {
         return (try intervalCount(header: input, byteCount: UInt64(inputSize)), startSize, inputSize)
     }
 
-    /// Unpack the frontend container. Raw input streams can go directly to the runtime.
-    package static func prepareReplay(at url: URL, in directory: URL) throws -> (input: URL, start: MovieStart?) {
+    /// Extract the runtime input stream and starting data from the movie.
+    package static func prepareReplay(at url: URL, in directory: URL) throws -> (input: URL, start: MovieStart) {
         let file = try FileHandle(forReadingFrom: url)
         defer { try? file.close() }
         let layout = try inspect(file)
-        guard layout.startSize > 0 else { return (url, nil) }
         try file.seek(toOffset: 16)
         guard let metadata = try file.read(upToCount: layout.startSize), metadata.count == layout.startSize,
               let input = try file.read(upToCount: layout.inputSize), input.count == layout.inputSize else {
@@ -70,9 +63,9 @@ public enum InputMovie {
         let count = header.littleEndian(UInt32.self, at: 8)
         let eventBytes = UInt64(header.littleEndian(UInt32.self, at: 12))
         let magic = header.prefix(8)
-        let legacy = magic == Data("MHGUTAS1".utf8) && eventBytes == 0
+        let controllerOnly = magic == Data("MHGUTAS1".utf8) && eventBytes == 0
         let keyboard = magic == Data("MHGUINP2".utf8) && eventBytes >= 16 && byteCount <= maxInputBytes
-        guard (legacy || keyboard), count > 0, byteCount == 16 + UInt64(count) * 24 + eventBytes else {
+        guard (controllerOnly || keyboard), count > 0, byteCount == 16 + UInt64(count) * 24 + eventBytes else {
             throw ProtocolError.invalidMessage("Invalid movie input header or section lengths.")
         }
         return count

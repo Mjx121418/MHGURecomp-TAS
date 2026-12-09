@@ -270,9 +270,8 @@ final class StudioModel: ObservableObject {
 
     func exportMovie(to url: URL) {
         guard session?.canExport == true, session?.mode == .paused, session?.pending == false else { return }
-        driver.exportMovie(to: url) { [weak self] embedded in
-            self?.message = embedded ? "Exported \(url.lastPathComponent)." :
-                "Exported legacy inputs to \(url.lastPathComponent). Supply the original save and time for replay."
+        driver.exportMovie(to: url) { [weak self] in
+            self?.message = "Exported \(url.lastPathComponent)."
             self?.hasError = false
         }
     }

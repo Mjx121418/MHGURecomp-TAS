@@ -73,7 +73,6 @@ final class StudioAcceptanceTests: XCTestCase {
         model.exportMovie(to: movie)
         try await waitFor("the exported movie") { FileManager.default.fileExists(atPath: movie.path) }
         let replay = try InputMovie.prepareReplay(at: movie, in: work)
-        XCTAssertNotNil(replay.start)
         let data = try Data(contentsOf: replay.input)
         XCTAssertEqual(data.prefix(8), Data("MHGUTAS1".utf8))
         XCTAssertEqual(data.count, 16 + 3 * 24)
@@ -105,7 +104,7 @@ final class StudioAcceptanceTests: XCTestCase {
         replayInput.replaceSubrange((secondPacket + 8)..<(secondPacket + 24),
                                     with: secondSticks.map(\.littleEndian).withUnsafeBytes { Data($0) })
         let replayMovie = work.appendingPathComponent("replay.bin")
-        try InputMovie.wrap(replayInput, start: XCTUnwrap(replay.start)).write(to: replayMovie)
+        try InputMovie.wrap(replayInput, start: replay.start).write(to: replayMovie)
         environment["MHGU_TAS_INPUT_SCRIPT"] = replayMovie.path
         environment["MHGU_TAS_BOOT_CHECKPOINTS"] = "4"
         model.launch(URL(fileURLWithPath: executable), environment: environment, isolateSave: true)

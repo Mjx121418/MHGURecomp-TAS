@@ -17,11 +17,10 @@ final class MovieTests: XCTestCase {
         XCTAssertEqual(encoded.littleEndian(UInt32.self, at: 24), 1)
         let movie = work.appendingPathComponent("recording.bin")
         try InputMovie.wrap(input, start: start).write(to: movie)
-        XCTAssertTrue(try InputMovie.hasStartingData(at: movie))
         XCTAssertEqual(try InputMovie.intervalCount(at: movie), 1)
         let replay = try InputMovie.prepareReplay(at: movie, in: work)
         XCTAssertEqual(try Data(contentsOf: replay.input), input)
-        let decoded = try XCTUnwrap(replay.start)
+        let decoded = replay.start
         XCTAssertEqual(decoded.epoch, start.epoch)
         let save = work.appendingPathComponent("save")
         try decoded.writeSave(to: save)
@@ -66,15 +65,13 @@ final class MovieTests: XCTestCase {
         XCTAssertThrowsError(try InputMovie.wrap(input.dropLast(), start: start))
     }
 
-    func testLegacyMovieAndInvalidContainerLength() throws {
+    func testRejectsStandaloneInputAndInvalidContainerLength() throws {
         let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: file) }
         let input = Data("MHGUTAS1".utf8) + Data([1, 0, 0, 0]) + Data(count: 4 + 24)
         try input.write(to: file)
-        XCTAssertEqual(try InputMovie.intervalCount(at: file), 1)
-        let replay = try InputMovie.prepareReplay(at: file, in: file.deletingLastPathComponent())
-        XCTAssertEqual(replay.input, file)
-        XCTAssertNil(replay.start)
+        XCTAssertThrowsError(try InputMovie.intervalCount(at: file))
+        XCTAssertThrowsError(try InputMovie.prepareReplay(at: file, in: file.deletingLastPathComponent()))
 
         let start = try MovieStart(epoch: MovieStart.defaultEpoch)
         let movie = try InputMovie.wrap(input, start: start)

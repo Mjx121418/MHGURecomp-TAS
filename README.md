@@ -427,10 +427,9 @@ Choose the **Starting Save** folder or its `system` file. The starting save incl
 optional `system_backup`. Native sessions use a private working copy of the save.
 
 **Export Movie** creates an `MHGUTAS2` movie with the boot time, compressed starting save,
-and input stream. Native **Replay Movie** uses the embedded starting data automatically,
-including for MP4 export. For legacy `MHGUTAS1` movies, choose the starting save and time
-used by the recording. Pass a raw input stream to `MHGU_TAS_INPUT_SCRIPT` for direct
-runtime launches.
+and input stream. **Replay Movie** requires this format and uses the embedded starting
+data automatically, including for MP4 export. Direct runtime launches still take a raw
+input stream through `MHGU_TAS_INPUT_SCRIPT`.
 
 The controller panel's **Software keyboard** field is enabled when the game opens
 an inline keyboard in a live session. Select **Set Text** to update the game's text,
@@ -476,8 +475,8 @@ inspector. Click or drag in either stick pad to set its position. Enter a raw va
 from -32767 to 32767 in an X or Y field and press Return for precise adjustment.
 Use the toolbar to pause, resume, or step a specified number of frames. **P**
 toggles pause and **N** advances one frame. While paused, **Export Movie** saves the inputs
-applied since launch. Direct native launches export legacy `MHGUTAS1` inputs when
-the session has no captured boot data.
+applied since launch along with the captured starting save and time. Start a recording
+from the launcher to capture both.
 
 The [frontend protocol](docs/TAS-FRONTEND-PROTOCOL.md) carries controller commands,
 checkpoint values, preview frames, and input movies over a loopback connection.
