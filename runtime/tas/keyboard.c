@@ -149,15 +149,3 @@ int tas_keyboard_poll(char *text, size_t size, int *chars) {
     if (started && !replaying && event != TI_NONE) record_event(event, text);
     return event;
 }
-
-void tas_keyboard_write_inspection(FILE *out) {
-    TextinputPrompt prompt;
-    if (!textinput_snapshot(&prompt)) return;
-    fprintf(out, ",\"keyboard\":{\"id\":%" PRIu32 ",\"max_chars\":%d,\"text\":\"", prompt.id, prompt.max_chars);
-    for (const unsigned char *p = (const unsigned char *)prompt.text; *p; p++) {
-        if (*p == '"' || *p == '\\') fputc('\\', out);
-        if (*p < 0x20) fprintf(out, "\\u%04x", (unsigned)*p);
-        else fputc(*p, out);
-    }
-    fputs("\"}", out);
-}

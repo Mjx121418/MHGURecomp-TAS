@@ -6,13 +6,7 @@
 #include "boot.h"
 #include "remote.h"
 
-#ifndef _WIN32
-#include <arpa/inet.h>
-#include <errno.h>
-#include <netinet/tcp.h>
-#include <sys/socket.h>
-#include <unistd.h>
-
+#include "../net/tas_socket.h"
 #include "control.h"
 #include "input.h"
 #include "trace.h"
@@ -40,17 +34,12 @@ bool tas_remote_enabled(void) { return enabled; }
 
 void tas_remote_checkpoint(uint64_t index, uint64_t tick) {
     if (!enabled) return;
-    char *json = NULL;
-    size_t size = 0;
-    FILE *out = open_memstream(&json, &size);
-    if (!out) return;
-    tas_write_inspection(out, index, tick);
-    if (!fclose(out) && size < sizeof checkpoint_json) {
-        pthread_mutex_lock(&snapshots);
-        memcpy(checkpoint_json, json, size + 1);
-        pthread_mutex_unlock(&snapshots);
-    }
-    free(json);
+    char json[CHECKPOINT_MAX_BYTES];
+    size_t size = tas_write_inspection(json, sizeof json, index, tick);
+    if (!size) return;
+    pthread_mutex_lock(&snapshots);
+    memcpy(checkpoint_json, json, size + 1);
+    pthread_mutex_unlock(&snapshots);
 }
 
 static uint32_t get_u32(const uint8_t *p) {
@@ -148,45 +137,27 @@ void tas_remote_publish_frame(uint64_t number, uint32_t width, uint32_t height,
     pthread_mutex_unlock(&snapshots);
 }
 
-static bool read_exact(int socket_fd, uint8_t *bytes, size_t size) {
-    while (size) {
-        ssize_t n = recv(socket_fd, bytes, size, 0);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) return false;
-        bytes += n;
-        size -= (size_t)n;
-    }
-    return true;
+static bool read_exact(TasSocket socket_fd, uint8_t *bytes, size_t size) {
+    int error;
+    return tas_socket_read(socket_fd, bytes, size, &error) == TAS_SOCKET_OK;
 }
 
-static bool send_exact(int socket_fd, const void *data, size_t size) {
-    const uint8_t *bytes = data;
-#ifdef MSG_NOSIGNAL
-    const int flags = MSG_NOSIGNAL;
-#else
-    const int flags = 0;
-#endif
-    while (size) {
-        ssize_t n = send(socket_fd, bytes, size, flags);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) return false;
-        bytes += n;
-        size -= (size_t)n;
-    }
-    return true;
+static bool send_exact(TasSocket socket_fd, const void *data, size_t size) {
+    int error;
+    return tas_socket_write(socket_fd, data, size, &error) == TAS_SOCKET_OK;
 }
 
-static bool reply(int socket_fd, uint8_t kind, const void *data, uint32_t size) {
+static bool reply(TasSocket socket_fd, uint8_t kind, const void *data, uint32_t size) {
     uint8_t header[5] = {kind};
     put_u32(header + 1, size);
     return send_exact(socket_fd, header, sizeof header) && send_exact(socket_fd, data, size);
 }
 
-static bool fail(int socket_fd, const char *message) {
+static bool fail(TasSocket socket_fd, const char *message) {
     return reply(socket_fd, REPLY_ERROR, message, (uint32_t)strlen(message));
 }
 
-static bool send_state(int socket_fd) {
+static bool send_state(TasSocket socket_fd) {
     TasControlStatus state = tas_control_status();
     char inspection[CHECKPOINT_MAX_BYTES], body[CHECKPOINT_MAX_BYTES + 512], keyboard[72] = "";
     if (state.keyboard_action != TI_NONE)
@@ -209,7 +180,7 @@ static bool send_state(int socket_fd) {
     return reply(socket_fd, REPLY_STATE, body, (uint32_t)n);
 }
 
-static bool send_frame(int socket_fd, uint64_t last) {
+static bool send_frame(TasSocket socket_fd, uint64_t last) {
     pthread_mutex_lock(&snapshots);
     uint32_t size = frame.number > last ? frame.size : 0;
     uint8_t *copy = size ? malloc(size) : NULL;
@@ -222,7 +193,7 @@ static bool send_frame(int socket_fd, uint64_t last) {
     return ok;
 }
 
-static bool send_movie(int socket_fd) {
+static bool send_movie(TasSocket socket_fd) {
     TasControlStatus state = tas_control_status();
     if (!state.live || strcmp(state.mode, "paused") || state.pending)
         return fail(socket_fd, "Pause a live session before exporting.");
@@ -235,7 +206,7 @@ static bool send_movie(int socket_fd) {
     return ok;
 }
 
-static bool set_input(int socket_fd, const uint8_t *data) {
+static bool set_input(TasSocket socket_fd, const uint8_t *data) {
     if (!tas_control_status().live) return fail(socket_fd, "This session is playing recorded input.");
     InputPacket input = {.buttons = (uint16_t)data[0] << 8 | data[1]};
     for (unsigned i = 0; i < 4; i++) {
@@ -248,7 +219,7 @@ static bool set_input(int socket_fd, const uint8_t *data) {
     return reply(socket_fd, REPLY_OK, NULL, 0);
 }
 
-static bool set_keyboard(int socket_fd, const uint8_t *data, uint32_t size) {
+static bool set_keyboard(TasSocket socket_fd, const uint8_t *data, uint32_t size) {
     if (size < KEYBOARD_HEADER_BYTES || size > KEYBOARD_MAX_BYTES || !get_u32(data) ||
         memchr(data + KEYBOARD_HEADER_BYTES, 0, size - KEYBOARD_HEADER_BYTES))
         return fail(socket_fd, "Invalid software keyboard input.");
@@ -258,7 +229,7 @@ static bool set_keyboard(int socket_fd, const uint8_t *data, uint32_t size) {
     return error ? fail(socket_fd, error) : reply(socket_fd, REPLY_OK, NULL, 0);
 }
 
-static bool command(int socket_fd, uint8_t kind, uint32_t size, const uint8_t *data) {
+static bool command(TasSocket socket_fd, uint8_t kind, uint32_t size, const uint8_t *data) {
     if (kind == CMD_KEYBOARD) return set_keyboard(socket_fd, data, size);
     if (kind == CMD_NATIVE_SAVE) {
         if (!tas_boot_frontend_state())
@@ -308,7 +279,7 @@ static bool command(int socket_fd, uint8_t kind, uint32_t size, const uint8_t *d
     return reply(socket_fd, REPLY_OK, NULL, 0);
 }
 
-static bool serve_request(int socket_fd) {
+static bool serve_request(TasSocket socket_fd) {
     uint8_t header[5], data[STATE_PATH_BYTES];
     if (!read_exact(socket_fd, header, sizeof header)) return false;
     uint32_t size = get_u32(header + 1);
@@ -318,31 +289,29 @@ static bool serve_request(int socket_fd) {
 }
 
 static void *serve(void *arg) {
-    int socket_fd = (int)(intptr_t)arg;
+    TasSocket socket_fd = (TasSocket)arg;
     if (send_exact(socket_fd, wire_magic, sizeof wire_magic - 1) && send_exact(socket_fd, token, sizeof token))
         while (serve_request(socket_fd)) {}
-    close(socket_fd);
+    tas_socket_close(socket_fd);
     tas_control_request(TAS_CONTROL_STOP, 0);
     return NULL;
 }
 
-static int connect_frontend(const char *env_port) {
+static TasSocket connect_frontend(const char *env_port) {
     const char *key = getenv("MHGU_TAS_FRONTEND_TOKEN"), *host = getenv("MHGU_TAS_FRONTEND_HOST");
     if (!key || strlen(key) != sizeof token) FATAL("TAS frontend requires a 32-byte session token\n");
     char *end;
     long port = strtol(env_port, &end, 10);
     if (end == env_port || *end || port <= 0 || port > UINT16_MAX) FATAL("Invalid TAS frontend port\n");
-    struct sockaddr_in address = {.sin_family = AF_INET, .sin_port = htons((uint16_t)port)};
-    if (inet_pton(AF_INET, host ? host : "127.0.0.1", &address.sin_addr) != 1)
-        FATAL("TAS frontend host must be an IPv4 address\n");
-    int socket_fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (socket_fd < 0 || connect(socket_fd, (struct sockaddr *)&address, sizeof address))
-        FATAL("Could not connect to the TAS frontend: %s\n", strerror(errno));
-    int one = 1;
-    setsockopt(socket_fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
-#ifdef SO_NOSIGPIPE
-    setsockopt(socket_fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+    int error;
+    TasSocket socket_fd = tas_socket_connect_ipv4(host ? host : "127.0.0.1", (uint16_t)port, &error);
+    if (socket_fd == TAS_SOCKET_INVALID) {
+#ifdef _WIN32
+        FATAL("Could not connect to the TAS frontend (Winsock error %d)\n", error);
+#else
+        FATAL("Could not connect to the TAS frontend: %s\n", strerror(error));
 #endif
+    }
     memcpy(token, key, sizeof token);
     return socket_fd;
 }
@@ -352,24 +321,10 @@ void tas_remote_start(void) {
     if (!env_port) return;
     if (!tas_control_enabled()) FATAL("TAS frontend requires an interactive session\n");
     if (tas_boot_live_input()) tas_input_enable_export();
-    int socket_fd = connect_frontend(env_port);
+    TasSocket socket_fd = connect_frontend(env_port);
     enabled = true;
     pthread_t worker;
     int error = pthread_create(&worker, NULL, serve, (void *)(intptr_t)socket_fd);
     if (error) FATAL("Could not start TAS frontend transport (%d)\n", error);
     pthread_detach(worker);
 }
-#else
-void tas_remote_start(void) {
-    if (getenv("MHGU_TAS_FRONTEND_PORT")) FATAL("The TAS frontend transport requires macOS or Linux\n");
-}
-bool tas_remote_enabled(void) { return false; }
-void tas_remote_checkpoint(uint64_t index, uint64_t tick) { (void)index; (void)tick; }
-bool tas_remote_checkpoint_preview(FILE *file, bool restore) { (void)file; (void)restore; return false; }
-bool tas_remote_frame_due(void) { return false; }
-bool tas_remote_wait_for_shader_build(void) { return tas_boot_replaying(); }
-void tas_remote_publish_frame(uint64_t number, uint32_t width, uint32_t height,
-                              bool bgra, bool flip_y, const void *pixels) {
-    (void)number; (void)width; (void)height; (void)bgra; (void)flip_y; (void)pixels;
-}
-#endif

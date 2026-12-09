@@ -16,7 +16,6 @@ void tas_keyboard_begin_live(uint64_t interval);
 void tas_keyboard_begin_replay(uint32_t interval);
 void tas_keyboard_end_interval(void);
 int tas_keyboard_poll(char *text, size_t size, int *chars);
-void tas_keyboard_write_inspection(FILE *out);
 
 // The event stream is stored after the controller packets.
 uint32_t tas_keyboard_size(void);

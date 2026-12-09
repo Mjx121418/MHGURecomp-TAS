@@ -1,6 +1,12 @@
 #include <inttypes.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#include <wchar.h>
+#include <windows.h>
+#endif
 
 #include "../rt.h"
 #include "input.h"
@@ -87,15 +93,46 @@ static void apply_packet(const InputPacket *input) {
     input_set(input->buttons, s[0], s[1], s[2], s[3]);
 }
 
+static FILE *open_temporary_movie(void) {
+#ifdef _WIN32
+    // The Windows CRT's tmpfile uses the drive root, which may be unwritable.
+    wchar_t path[MAX_PATH];
+    DWORD length = GetTempPathW(MAX_PATH, path);
+    if (!length || length >= MAX_PATH) return NULL;
+    for (int attempt = 0; attempt < 8; attempt++) {
+        unsigned random;
+        if (rand_s(&random) || swprintf(path + length, MAX_PATH - length, L"mhgu-tas-%08x.tmp", random) < 0)
+            return NULL;
+        HANDLE file = CreateFileW(path, GENERIC_READ | GENERIC_WRITE | DELETE, 0, NULL, CREATE_NEW,
+                                  FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, NULL);
+        if (file == INVALID_HANDLE_VALUE) {
+            if (GetLastError() == ERROR_FILE_EXISTS) continue;
+            return NULL;
+        }
+        int descriptor = _open_osfhandle((intptr_t)file, _O_RDWR | _O_BINARY | _O_NOINHERIT);
+        if (descriptor < 0) {
+            CloseHandle(file);
+            return NULL;
+        }
+        FILE *movie = _fdopen(descriptor, "w+b");
+        if (!movie) _close(descriptor);
+        return movie;
+    }
+    return NULL;
+#else
+    return tmpfile();
+#endif
+}
+
 void tas_input_enable_export(void) {
-    export.file = tmpfile();
+    export.file = open_temporary_movie();
     if (!export.file) FATAL("TAS input export: could not create a temporary movie\n");
 }
 
 const char *tas_input_record_from_replay(uint32_t intervals) {
     if (!packets) return "No replay is active.";
     if (intervals >= max_export_intervals) return "The replay prefix leaves no room in the 64 MiB movie.";
-    FILE *file = tmpfile();
+    FILE *file = open_temporary_movie();
     if (!file) return "Could not create a temporary movie.";
     uint32_t count = 0;
     while (count < intervals && write_packet(file, &packets[count])) count++;

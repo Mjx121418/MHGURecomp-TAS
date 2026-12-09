@@ -1,9 +1,10 @@
 #include <inttypes.h>
+#include <stdarg.h>
 #include <string.h>
 
 #include "../rt.h"
 #include "../hle/input.h"
-#include "keyboard.h"
+#include "../textinput.h"
 #include "trace.h"
 
 static FILE *trace;
@@ -75,25 +76,46 @@ bool tas_inspection_checkpoint(FILE *file, bool restore) {
            fwrite(&game_draws, sizeof game_draws, 1, file) == 1 && fwrite(&global_draws, sizeof global_draws, 1, file) == 1;
 }
 
-static void words(FILE *out, uint32_t base, uint32_t offset, unsigned count) {
+typedef struct {
+    FILE *file;
+    char *next;
+    size_t remaining;
+} TraceOutput;
+
+static void trace_printf(TraceOutput *out, const char *format, ...) {
+    va_list args;
+    va_start(args, format);
+    if (out->file) vfprintf(out->file, format, args);
+    else if (out->remaining) {
+        int count = vsnprintf(out->next, out->remaining, format, args);
+        if (count < 0 || (size_t)count >= out->remaining) out->remaining = 0;
+        else {
+            out->next += count;
+            out->remaining -= (size_t)count;
+        }
+    }
+    va_end(args);
+}
+
+static void words(TraceOutput *out, uint32_t base, uint32_t offset, unsigned count) {
     uint32_t values[4];
     if (!read_guest(base, offset, values, count * sizeof *values)) {
-        fputs("null", out);
+        trace_printf(out, "null");
         return;
     }
-    fputc('[', out);
-    for (unsigned i = 0; i < count; i++) fprintf(out, "%s%" PRIu32, i ? "," : "", values[i]);
-    fputc(']', out);
+    trace_printf(out, "%c", '[');
+    for (unsigned i = 0; i < count; i++) trace_printf(out, "%s%" PRIu32, i ? "," : "", values[i]);
+    trace_printf(out, "%c", ']');
 }
 
-static void field(FILE *out, const char *name, uint32_t base, uint32_t offset, uint32_t size) {
+static void field(TraceOutput *out, const char *name, uint32_t base, uint32_t offset, uint32_t size) {
     uint32_t value = 0;
-    fprintf(out, ",\"%s\":", name);
-    if (read_guest(base, offset, &value, size)) fprintf(out, "%" PRIu32, value);
-    else fputs("null", out);
+    trace_printf(out, ",\"%s\":", name);
+    if (read_guest(base, offset, &value, size)) trace_printf(out, "%" PRIu32, value);
+    else trace_printf(out, "null");
 }
 
-static void command_entries(FILE *out, uint32_t hunter, uint32_t table, uint32_t count) {
+static void command_entries(TraceOutput *out, uint32_t hunter, uint32_t table, uint32_t count) {
     uint32_t entries[COMMAND_SLOTS];
     uint32_t array = pointer(table, 0x14);
     if (count && ((array & 3) || !read_guest(array, 0, entries, count * sizeof *entries))) return;
@@ -112,23 +134,23 @@ static void command_entries(FILE *out, uint32_t hunter, uint32_t table, uint32_t
             if (enabled) matched[matches++] = i;
         }
         if (readable) {
-            fputs(",\"matched_entries\":[", out);
-            for (uint32_t i = 0; i < matches; i++) fprintf(out, "%s%" PRIu32, i ? "," : "", matched[i]);
-            fputc(']', out);
+            trace_printf(out, ",\"matched_entries\":[");
+            for (uint32_t i = 0; i < matches; i++) trace_printf(out, "%s%" PRIu32, i ? "," : "", matched[i]);
+            trace_printf(out, "%c", ']');
         }
     }
 
     // The entry reader at 0x46d018 loads PreFrame, StartFrame, and EndFrame as floats.
-    fputs(",\"entry_timing_bits\":[", out);
+    trace_printf(out, ",\"entry_timing_bits\":[");
     for (uint32_t i = 0; i < count; i++) {
-        if (i) fputc(',', out);
-        if (entries[i] & 3) fputs("null", out);
+        if (i) trace_printf(out, "%c", ',');
+        if (entries[i] & 3) trace_printf(out, "null");
         else words(out, entries[i], 0x0c, 3);
     }
-    fputc(']', out);
+    trace_printf(out, "%c", ']');
 }
 
-static void hunter_combat(FILE *out, uint32_t hunter) {
+static void hunter_combat(TraceOutput *out, uint32_t hunter) {
     field(out, "motion_rate_bits", hunter, 0x50c, 4);
 
     // 0x499274 constructs the primary melee attack. 0x369328 checks whether its hitbox is open.
@@ -142,7 +164,7 @@ static void hunter_combat(FILE *out, uint32_t hunter) {
         read_guest(hunter, attack + 0x34, &number, sizeof number) && number != UINT16_MAX &&
         read_guest(hunter, attack + 0x38, &motion_value, sizeof motion_value) &&
         read_guest(hunter, attack + 0x5c, timing, sizeof timing)) {
-        fprintf(out, ",\"melee_attack\":{\"number\":%u,\"motion_value\":%d,"
+        trace_printf(out, ",\"melee_attack\":{\"number\":%u,\"motion_value\":%d,"
                      "\"opens_in_bits\":%" PRIu32 ",\"active_time_bits\":%" PRIu32 "}",
                 (unsigned)number, (int)motion_value, timing[0], timing[1]);
     }
@@ -150,46 +172,46 @@ static void hunter_combat(FILE *out, uint32_t hunter) {
     uint32_t table, id, count;
     if (!read_guest(hunter, 0x24a8, &table, sizeof table) || !read_guest(hunter, 0x24ac, &id, sizeof id)) return;
     const bool active = table && id && id != 9999;
-    fprintf(out, ",\"command_table\":{\"table_id\":%" PRIu32 ",\"active\":%s", id, active ? "true" : "false");
+    trace_printf(out, ",\"command_table\":{\"table_id\":%" PRIu32 ",\"active\":%s", id, active ? "true" : "false");
     if (active) {
         // 0x47b9c8 samples the motion frame and step used by the command window check.
-        fputs(",\"frame_step_bits\":", out);
+        trace_printf(out, ",\"frame_step_bits\":");
         words(out, hunter, 0x14d0, 2);
         field(out, "delay_bits", hunter, 0x24e0, 4);
         if (!(table & 3) && read_guest(table, 8, &count, sizeof count) && count <= COMMAND_SLOTS) {
-            fprintf(out, ",\"entry_count\":%" PRIu32, count);
+            trace_printf(out, ",\"entry_count\":%" PRIu32, count);
             command_entries(out, hunter, table, count);
         }
     }
-    fputc('}', out);
+    trace_printf(out, "%c", '}');
 }
 
-static void monster_parts(FILE *out, uint32_t info) {
+static void monster_parts(TraceOutput *out, uint32_t info) {
     // 0x2986a0 depletes the primary threshold. The preceding byte counts depletion cycles.
     uint8_t parts[8][12];
     if (!read_guest(info, 0x3bc, parts, sizeof parts)) return;
-    fputs(",\"parts\":[", out);
+    trace_printf(out, ",\"parts\":[");
     for (unsigned i = 0; i < sizeof parts / sizeof parts[0]; i++) {
         int16_t remaining;
         memcpy(&remaining, parts[i] + 2, sizeof remaining);
-        fprintf(out, "%s{\"slot\":%u,\"remaining\":%d,\"cycles\":%u}", i ? "," : "", i, (int)remaining, (unsigned)parts[i][0]);
+        trace_printf(out, "%s{\"slot\":%u,\"remaining\":%d,\"cycles\":%u}", i ? "," : "", i, (int)remaining, (unsigned)parts[i][0]);
     }
-    fputc(']', out);
+    trace_printf(out, "%c", ']');
 }
 
-static void entity(FILE *out, uint32_t addr, bool enemy, ActorIdentity *identity, bool in_quest, bool local) {
+static void entity(TraceOutput *out, uint32_t addr, bool enemy, ActorIdentity *identity, bool in_quest, bool local) {
     if (!addr) {
         if (identity) identity->address = 0;
-        fputs("null", out);
+        trace_printf(out, "null");
         return;
     }
     uint32_t vtable = pointer(addr, 0);
     bool readable = !(addr & 3) && vtable >= 0x200000 && vtable < 0x2400000;
-    fprintf(out, "{\"address\":%" PRIu32 ",\"readable\":%s", addr, readable ? "true" : "false");
+    trace_printf(out, "{\"address\":%" PRIu32 ",\"readable\":%s", addr, readable ? "true" : "false");
     if (identity && !readable) identity->address = 0;
     if (readable) {
         uint32_t info = enemy ? pointer(addr, 0x1428) : addr;
-        fprintf(out, ",\"vtable\":%" PRIu32 ",\"position_bits\":", vtable);
+        trace_printf(out, ",\"vtable\":%" PRIu32 ",\"position_bits\":", vtable);
         words(out, info, 0x40, 3);
         field(out, "zone", addr, 0x1054, 1);
         field(out, "action", addr, enemy ? 0x73e0 : 0x2506, enemy ? 4 : 2);
@@ -203,12 +225,12 @@ static void entity(FILE *out, uint32_t addr, bool enemy, ActorIdentity *identity
             identity->address = addr;
             identity->vtable = vtable;
             identity->network_id = network_id;
-            fprintf(out, ",\"lifetime\":%" PRIu64, identity->lifetime);
+            trace_printf(out, ",\"lifetime\":%" PRIu64, identity->lifetime);
             if (enemy) {
                 uint32_t max_hp;
-                if (has_id) fprintf(out, ",\"network_id\":%u", (unsigned)network_id);
+                if (has_id) trace_printf(out, ",\"network_id\":%u", (unsigned)network_id);
                 if (read_guest(info, 0x374, &max_hp, sizeof max_hp) && max_hp && max_hp <= INT32_MAX) {
-                    fprintf(out, ",\"max_hp\":%" PRIu32, max_hp);
+                    trace_printf(out, ",\"max_hp\":%" PRIu32, max_hp);
                     if (has_id && network_id < 10000) monster_parts(out, info);
                 }
             } else if (in_quest) {
@@ -220,71 +242,86 @@ static void entity(FILE *out, uint32_t addr, bool enemy, ActorIdentity *identity
             }
         }
     }
-    fputc('}', out);
+    trace_printf(out, "%c", '}');
 }
 
-static void entities(FILE *out, uint32_t manager, unsigned count, bool enemy,
+static void entities(TraceOutput *out, uint32_t manager, unsigned count, bool enemy,
                      ActorIdentity *identities, bool in_quest, uint32_t local_slot) {
     uint32_t slots[ENEMY_SLOTS];
     if (!read_guest(manager, 0x1c, slots, count * sizeof *slots)) {
         if (identities) for (unsigned i = 0; i < count; i++) identities[i].address = 0;
-        fputs("null", out);
+        trace_printf(out, "null");
         return;
     }
-    fputc('[', out);
+    trace_printf(out, "%c", '[');
     for (unsigned i = 0; i < count; i++) {
-        if (i) fputc(',', out);
+        if (i) trace_printf(out, "%c", ',');
         entity(out, slots[i], enemy, identities ? &identities[i] : NULL, in_quest, i == local_slot);
     }
-    fputc(']', out);
+    trace_printf(out, "%c", ']');
 }
 
-static void write_checkpoint(FILE *out, uint64_t index, uint64_t tick, bool inspection) {
+static void write_keyboard(TraceOutput *out) {
+    TextinputPrompt prompt;
+    if (!textinput_snapshot(&prompt)) return;
+    trace_printf(out, ",\"keyboard\":{\"id\":%" PRIu32 ",\"max_chars\":%d,\"text\":\"", prompt.id, prompt.max_chars);
+    for (const unsigned char *p = (const unsigned char *)prompt.text; *p; p++) {
+        if (*p == '"' || *p == '\\') trace_printf(out, "%c", '\\');
+        if (*p < 0x20) trace_printf(out, "\\u%04x", (unsigned)*p);
+        else trace_printf(out, "%c", *p);
+    }
+    trace_printf(out, "\"}");
+}
+
+static void write_checkpoint(TraceOutput *out, uint64_t index, uint64_t tick, bool inspection) {
     uint32_t control = pointer(GAME_CONTROL, 0), quest = pointer(QUEST_MANAGER, 0);
     uint32_t system = pointer(ENGINE_SYSTEM, 0);
-    fprintf(out, "{\"kind\":\"checkpoint\",\"index\":%" PRIu64 ",\"tick\":%" PRIu64, index, tick);
+    trace_printf(out, "{\"kind\":\"checkpoint\",\"index\":%" PRIu64 ",\"tick\":%" PRIu64, index, tick);
     field(out, "town", control, 0x4c, 1);
     field(out, "quest_number", quest, 0xe0, 4);
     field(out, "quest_phase", quest, 0x50, 1);
     field(out, "quest_stage", pointer(quest, 0xa4), 0x10, 1);
     field(out, "step_bits", system, 0x68, 4);
-    fputs(",\"timer_bits\":", out);
+    trace_printf(out, ",\"timer_bits\":");
     words(out, system, 0x20, 2);
-    fputs(",\"game_rng\":", out);
+    trace_printf(out, ",\"game_rng\":");
     words(out, control, 0x20, 4);
-    fputs(",\"global_rng\":", out);
+    trace_printf(out, ",\"global_rng\":");
     words(out, GLOBAL_RNG, 0, 4);
     uint32_t local_slot = UINT32_MAX;
     uint8_t town;
     bool in_quest = false;
     if (inspection) {
-        tas_keyboard_write_inspection(out);
+        write_keyboard(out);
         if (read_guest(control, 0x30, &local_slot, sizeof local_slot) && local_slot < PLAYER_SLOTS)
-            fprintf(out, ",\"local_slot\":%" PRIu32, local_slot);
+            trace_printf(out, ",\"local_slot\":%" PRIu32, local_slot);
         in_quest = read_guest(control, 0x4c, &town, sizeof town) && town == UINT8_MAX;
         if (index > 1) {
             InputPacket applied;
             input_get(&applied.buttons, applied.sticks);
             const int32_t *s = applied.sticks;
-            fprintf(out, ",\"applied_input\":{\"interval\":%" PRIu64 ",\"buttons\":%" PRIu64
+            trace_printf(out, ",\"applied_input\":{\"interval\":%" PRIu64 ",\"buttons\":%" PRIu64
                          ",\"sticks\":[%d,%d,%d,%d]}", index - 2, applied.buttons, s[0], s[1], s[2], s[3]);
         }
         if (observing_rng)
-            fprintf(out, ",\"rng_draws\":{\"game\":%" PRIu64 ",\"global\":%" PRIu64 "}", game_draws, global_draws);
+            trace_printf(out, ",\"rng_draws\":{\"game\":%" PRIu64 ",\"global\":%" PRIu64 "}", game_draws, global_draws);
     }
-    fputs(",\"players\":", out);
+    trace_printf(out, ",\"players\":");
     entities(out, pointer(PLAYER_MANAGER, 0), PLAYER_SLOTS, false, inspection ? players : NULL, in_quest, local_slot);
-    fputs(",\"enemies\":", out);
+    trace_printf(out, ",\"enemies\":");
     entities(out, pointer(ENEMY_MANAGER, 0), ENEMY_SLOTS, true, inspection ? enemies : NULL, in_quest, UINT32_MAX);
-    fputs("}\n", out);
+    trace_printf(out, "}\n");
 }
 
-void tas_write_inspection(FILE *out, uint64_t index, uint64_t tick) {
-    write_checkpoint(out, index, tick, true);
+size_t tas_write_inspection(char *json, size_t capacity, uint64_t index, uint64_t tick) {
+    TraceOutput out = {.next = json, .remaining = capacity};
+    write_checkpoint(&out, index, tick, true);
+    return out.remaining ? capacity - out.remaining : 0;
 }
 
 void tas_trace_checkpoint(uint64_t index, uint64_t tick) {
-    write_checkpoint(trace, index, tick, false);
+    TraceOutput out = {.file = trace};
+    write_checkpoint(&out, index, tick, false);
     if (ferror(trace)) FATAL("TAS trace: write failed\n");
 }
 

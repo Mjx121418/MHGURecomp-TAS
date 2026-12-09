@@ -45,7 +45,7 @@ RT_SRC   := $(wildcard runtime/*.c) $(wildcard runtime/hle/*.c) $(wildcard runti
 # (simd_int.c / neon.c, helpers of the recompiled code, live in the executable: the game code library imports them,
 # and runtime/interp.c uses them too)
 RT_HDRS  := $(wildcard runtime/*.h) $(wildcard runtime/platform/*.h) $(wildcard runtime/nvn/*.h) $(wildcard runtime/nvn/*/*.h) \
-            $(wildcard runtime/tas/*.h)
+            $(wildcard runtime/tas/*.h) runtime/net/tas_socket.h
 
 ifeq ($(PLATFORM),windows)
 EXE      := $(B)/mhgurecomp.exe
