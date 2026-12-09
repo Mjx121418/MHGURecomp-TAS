@@ -30,3 +30,5 @@ __pycache__/
 /run2/
 /run3/
 .DS_Store
+TASImGui.json
+TASStudio.json

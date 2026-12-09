@@ -3,15 +3,16 @@
 #include <SDL3/SDL.h>
 
 #include <algorithm>
+#include <fstream>
 
 namespace {
-#ifdef _WIN32
-constexpr auto native_executable = "build/mhgurecomp.exe";
-constexpr auto continuation_executable = "build-native-graphics-state/mhgurecomp.exe";
-#else
-constexpr auto native_executable = "build/mhgurecomp";
-constexpr auto continuation_executable = "build-native-graphics-state/mhgurecomp";
-#endif
+constexpr auto config_name = "TASImGui.json";
+
+tas::fs::path config_path() {
+    const auto *base = SDL_GetBasePath();
+    if (!base) throw std::runtime_error("Could not find the TASImGui directory.");
+    return tas::fs::u8path(base) / config_name;
+}
 
 std::string environment(const char *name, const char *fallback = "") {
     auto value = SDL_getenv(name);
@@ -19,10 +20,41 @@ std::string environment(const char *name, const char *fallback = "") {
 }
 }
 
-LaunchForm::LaunchForm() : executable(environment("MHGU_TAS_EXECUTABLE", native_executable)),
-    state_executable(environment("MHGU_TAS_STATE_EXECUTABLE", continuation_executable)),
+LaunchForm::LaunchForm() : executable(environment("MHGU_TAS_EXECUTABLE")),
+    state_executable(environment("MHGU_TAS_STATE_EXECUTABLE")),
     game(environment("MHGU_GAME_DIR")), save(environment("MHGU_SAVE_DIR")),
     epoch(environment("MHGU_TAS_UNIX_EPOCH", "2000-01-01T00:00:00Z")) {}
+
+void LaunchForm::load_paths() {
+    const auto path = config_path();
+    if (!tas::fs::exists(path)) return;
+    std::ifstream file(path, std::ios::binary);
+    auto paths = nlohmann::json::parse(file, nullptr, false);
+    if (!paths.is_object() || !std::all_of(paths.begin(), paths.end(), [](const auto &value) { return value.is_string(); }))
+        throw std::runtime_error("Could not read " + path.u8string() + ". Expected a JSON object containing path strings.");
+    saved_paths_ = std::move(paths);
+    if (!SDL_getenv("MHGU_TAS_EXECUTABLE")) executable = saved_paths_.value("executable", std::string{});
+    if (!SDL_getenv("MHGU_TAS_STATE_EXECUTABLE")) state_executable = saved_paths_.value("stateExecutable", std::string{});
+    if (!SDL_getenv("MHGU_GAME_DIR")) game = saved_paths_.value("gameData", std::string{});
+}
+
+void LaunchForm::remember_path(const char *key, const std::string &value) {
+    const auto path = config_path();
+    if (value.empty()) saved_paths_.erase(key);
+    else saved_paths_[key] = tas::absolute_path(value).u8string();
+
+    try {
+        tas::TemporaryDirectory staging(path.parent_path());
+        const auto pending = staging.path() / config_name;
+        std::ofstream file(pending, std::ios::binary);
+        file << saved_paths_.dump(2) << '\n';
+        file.close();
+        if (!file) throw std::runtime_error("Writing the configuration failed.");
+        tas::fs::rename(pending, path);
+    } catch (const std::exception &error) {
+        throw std::runtime_error("Could not save " + path.u8string() + ". " + error.what());
+    }
+}
 
 tas::Launch LaunchForm::request() const {
     tas::Launch launch;
@@ -75,8 +107,11 @@ void App::draw_launcher() {
     tas_ui_width(230);
     tas_ui_choice("Session", &launcher_.action, launcher_.savestates() ?
         "New Recording\0Replay Movie\0Load State\0" : "New Recording\0Replay Movie\0");
-    path_field("Game executable", launcher_.savestates() ? &LaunchForm::state_executable : &LaunchForm::executable, TAS_OPEN_FILE);
-    path_field("Game data", &LaunchForm::game, TAS_OPEN_FOLDER);
+    if (launcher_.savestates())
+        path_field("Game executable", &LaunchForm::state_executable, TAS_OPEN_FILE, "stateExecutable");
+    else
+        path_field("Game executable", &LaunchForm::executable, TAS_OPEN_FILE, "executable");
+    path_field("Game data", &LaunchForm::game, TAS_OPEN_FOLDER, "gameData");
     if (launcher_.game.empty()) tas_ui_note("Game data defaults to the data folder next to the executable.");
 
     if (launcher_.restoring()) {
@@ -105,12 +140,22 @@ void App::draw_launcher() {
     tas_ui_end_panel();
 }
 
-void App::path_field(const char *label, std::string LaunchForm::*member, TASPathDialog kind) {
+void App::path_field(const char *label, std::string LaunchForm::*member, TASPathDialog kind, const char *config_key) {
+    const auto remember = [this, config_key](const std::string &value) {
+        if (!config_key) return;
+        try { launcher_.remember_path(config_key, value); message_.clear(); }
+        catch (const std::exception &error) { message_ = error.what(); }
+    };
     tas_ui_text(label);
-    text_field(std::string("##") + label, launcher_.*member, std::max(120.f, tas_ui_available_width() - 100.f));
+    const std::string id = config_key ? config_key : label;
+    if (text_field("##" + id, launcher_.*member, std::max(120.f, tas_ui_available_width() - 100.f)))
+        remember(launcher_.*member);
     tas_ui_same_line();
     tas_ui_disable(bool(dialog_));
-    if (button(std::string("Choose...##") + label, false, 86))
-        choose(kind, launcher_.*member, [this, member](const std::string &path) { launcher_.*member = path; });
+    if (button("Choose...##" + id, false, 86))
+        choose(kind, launcher_.*member, [this, member, remember](const std::string &path) {
+            launcher_.*member = path;
+            remember(path);
+        });
     tas_ui_enable();
 }

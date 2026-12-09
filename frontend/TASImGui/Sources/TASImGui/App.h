@@ -15,7 +15,12 @@ struct LaunchForm {
     bool replaying() const { return action == 1; }
     bool restoring() const { return savestates() && action == 2; }
     bool exporting() const { return !savestates() && replaying() && export_video; }
+    void load_paths();
+    void remember_path(const char *key, const std::string &value);
     tas::Launch request() const;
+
+private:
+    nlohmann::json saved_paths_ = nlohmann::json::object();
 };
 
 class App {
@@ -52,7 +57,8 @@ private:
     void update_dialog();
     void draw_message() const;
     void draw_launcher();
-    void path_field(const char *label, std::string LaunchForm::*member, TASPathDialog kind);
+    void path_field(const char *label, std::string LaunchForm::*member, TASPathDialog kind,
+                    const char *config_key = nullptr);
     void draw_studio();
     void draw_toolbar(const tas::State &state);
     void draw_controller(bool live);

@@ -4,38 +4,6 @@ import TASRuntime
 import TASWire
 import UniformTypeIdentifiers
 
-struct LaunchOptions {
-    enum Backend: String, CaseIterable { case native = "Native", nativeState = "Native Savestates" }
-    enum NativeAction: String, CaseIterable { case record = "New Recording", replay = "Replay Movie" }
-    enum NativeStateAction: String, CaseIterable {
-        case record = "New Recording", replay = "Replay Movie", restore = "Load State"
-    }
-
-    var backend = Backend.native
-    var nativeAction = NativeAction.record
-    var nativeStateAction = NativeStateAction.record
-    var executable = LaunchOptions.existingPath("build/mhgurecomp")
-    var stateExecutable = LaunchOptions.existingPath("build-native-graphics-state/mhgurecomp")
-    var gameData = LaunchOptions.environmentPath("MHGU_GAME_DIR")
-    var stateGameData = LaunchOptions.environmentPath("MHGU_GAME_DIR") ??
-        LaunchOptions.existingPath("../MHGURecomp/build/data")
-    var nativeState: URL?
-    var nativeSave = LaunchOptions.environmentPath("MHGU_SAVE_DIR")
-    var initialTime = ProcessInfo.processInfo.environment["MHGU_TAS_UNIX_EPOCH"] ?? "2000-01-01T00:00:00Z"
-    var movie: URL?
-    var replayFrames = ""
-    var exportVideo = false
-
-    private static func existingPath(_ path: String) -> URL? {
-        let url = URL(fileURLWithPath: path).standardizedFileURL
-        return FileManager.default.fileExists(atPath: url.path) ? url : nil
-    }
-
-    private static func environmentPath(_ key: String) -> URL? {
-        ProcessInfo.processInfo.environment[key].flatMap(existingPath)
-    }
-}
-
 @MainActor
 struct LauncherView: View {
     @ObservedObject var model: StudioModel
@@ -69,8 +37,9 @@ struct LauncherView: View {
             Section {
                 switch options.backend {
                 case .native:
-                    path("Game Executable", $options.executable)
-                    path("Game Data", $options.gameData, selection: .directory, fallback: "Next to the game executable")
+                    path("Game Executable", $options.executable, configKey: .executable)
+                    path("Game Data", $options.gameData, selection: .directory, configKey: .gameData)
+                        .help("Uses the data folder next to the game executable when left unset.")
                     if options.nativeAction == .replay {
                         path("Input Movie", $options.movie)
                         TextField(options.exportVideo ? "Replay Frames" : "Pause After Frames",
@@ -82,9 +51,10 @@ struct LauncherView: View {
                         nativeStartingOptions
                     }
                 case .nativeState:
-                    path("Game Executable", $options.stateExecutable)
+                    path("Game Executable", $options.stateExecutable, configKey: .stateExecutable)
                         .help("Choose the Vulkan build compiled with TAS_CONTINUATIONS=1.")
-                    path("Game Data", $options.stateGameData, selection: .directory, fallback: "Next to the game executable")
+                    path("Game Data", $options.stateGameData, selection: .directory, configKey: .stateGameData)
+                        .help("Uses the data folder next to the game executable when left unset.")
                     switch options.nativeStateAction {
                     case .restore:
                         path("State Folder", $options.nativeState, selection: .directory)
@@ -100,6 +70,9 @@ struct LauncherView: View {
             }
             .disabled(model.exportingVideo)
 
+            if let error = options.pathConfigError {
+                Text(error).foregroundStyle(Color.orange).textSelection(.enabled)
+            }
             if let message = model.message {
                 Text(message).foregroundStyle(model.hasError ? Color.orange : Color.secondary)
                     .textSelection(.enabled)
@@ -124,7 +97,7 @@ struct LauncherView: View {
     }
 
     private func path(_ title: String, _ location: Binding<URL?>, selection: Selection = .file,
-                      fallback: String? = nil) -> some View {
+                      fallback: String? = nil, configKey: LaunchOptions.PathKey? = nil) -> some View {
         LabeledContent(title) {
             HStack(spacing: 8) {
                 Text(location.wrappedValue?.lastPathComponent ?? fallback ?? "Not selected")
@@ -139,15 +112,22 @@ struct LauncherView: View {
                     panel.canChooseDirectories = selection != .file
                     panel.canChooseFiles = selection != .directory
                     panel.directoryURL = location.wrappedValue?.deletingLastPathComponent()
-                    if panel.runModal() == .OK { location.wrappedValue = panel.url }
+                    if panel.runModal() == .OK, let url = panel.url {
+                        setPath(url, at: location, configKey: configKey)
+                    }
                 }
                 .accessibilityLabel("Choose \(title)")
-                if fallback != nil, location.wrappedValue != nil {
-                    Button("Clear") { location.wrappedValue = nil }
+                if (fallback != nil || configKey != nil), location.wrappedValue != nil {
+                    Button("Clear") { setPath(nil, at: location, configKey: configKey) }
                         .accessibilityLabel("Clear \(title)")
                 }
             }
         }
+    }
+
+    private func setPath(_ url: URL?, at location: Binding<URL?>, configKey: LaunchOptions.PathKey?) {
+        location.wrappedValue = url
+        if let configKey { options.rememberPath(url, for: configKey) }
     }
 
     private var initialTimeField: some View {

@@ -29,10 +29,11 @@ the same CMake targets and Winsock for the game connection. With a Visual
 Studio generator, the executable is under `build/Release`. The native
 Windows build and window still need verification on Windows.
 
-The launcher defaults to `build/mhgurecomp` for **Native** and
-`build-native-graphics-state/mhgurecomp` for **Native Savestates**. It uses
-the corresponding `.exe` names on Windows. Override the paths in the form
-or set `MHGU_TAS_EXECUTABLE` and `MHGU_TAS_STATE_EXECUTABLE` before launch.
+Choose the game executable in the launcher for **Native** and **Native
+Savestates**. The executable and game data paths start blank and are remembered
+in `TASImGui.json` beside the frontend. Environment variables
+`MHGU_TAS_EXECUTABLE`, `MHGU_TAS_STATE_EXECUTABLE`, and `MHGU_GAME_DIR`
+can override the saved paths for a launch.
 Use a Vulkan game build for the preview and build with `TAS_CONTINUATIONS=1`
 for native savestates.
 

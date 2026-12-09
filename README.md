@@ -421,7 +421,10 @@ Xcode's Swift toolchain. TAS Studio requires macOS 13 or newer.
 swift run --package-path frontend/TASStudio TASStudio
 ```
 
-Choose **Native** or **Native Savestates** in the launcher. For a fresh session,
+Choose **Native** or **Native Savestates** in the launcher. Choose **Game Executable**
+and **Game Data** for that mode. TAS Studio remembers these paths in `TASStudio.json`
+beside the frontend. You can leave **Game Data** empty to use the `data` folder next
+to the game executable. For a fresh session,
 set **Initial Time (UTC)** using a date and time such as `2000-01-01T00:00:00Z` or Unix seconds.
 Choose the **Starting Save** folder or its `system` file. The starting save includes the
 optional `system_backup`. Native sessions use a private working copy of the save.

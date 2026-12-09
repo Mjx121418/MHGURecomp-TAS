@@ -13,6 +13,8 @@ struct DialogResult {
 
 void App::run() {
     using namespace std::chrono;
+    try { launcher_.load_paths(); }
+    catch (const std::exception &error) { message_ = error.what(); }
     while (tas_ui_begin()) {
         auto start = steady_clock::now();
         update_session();
