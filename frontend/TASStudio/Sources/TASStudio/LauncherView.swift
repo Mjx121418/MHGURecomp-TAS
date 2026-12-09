@@ -72,7 +72,7 @@ struct LauncherView: View {
                     path("Game Executable", $options.executable)
                     path("Game Data", $options.gameData, selection: .directory, fallback: "Next to the game executable")
                     if options.nativeAction == .replay {
-                        path("Input Movie (TAS2)", $options.movie)
+                        path("Input Movie", $options.movie)
                         TextField(options.exportVideo ? "Replay Frames" : "Pause After Frames",
                                   text: $options.replayFrames, prompt: Text("End of movie"))
                             .accessibilityHint(options.exportVideo ? "Leave blank to export the entire movie." :
@@ -89,7 +89,7 @@ struct LauncherView: View {
                     case .restore:
                         path("State Folder", $options.nativeState, selection: .directory)
                     case .replay:
-                        path("Input Movie (TAS2)", $options.movie)
+                        path("Input Movie", $options.movie)
                         TextField("Pause After Frames", text: $options.replayFrames, prompt: Text("End of movie"))
                             .accessibilityHint("Enter 0 to pause before applying any recorded input.")
                     case .record:
