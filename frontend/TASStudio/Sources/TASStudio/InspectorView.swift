@@ -1,3 +1,4 @@
+import Foundation
 import SwiftUI
 import TASWire
 
@@ -6,6 +7,8 @@ struct InspectorView: View {
 
     let state: CheckpointState?
     let previous: CheckpointState?
+    let inspectorGroups: [InspectorGroup]
+    let inspectorTree: InspectorTree?
     let staged: ControllerInput?
 
     var body: some View {
@@ -29,31 +32,23 @@ struct InspectorView: View {
                     }
                     inputGroup(state.appliedInput)
 
-                    group("Quest") {
-                        value("Town", number(state.town))
-                        value("Number", number(state.questNumber))
-                        value("Phase", number(state.questPhase))
-                        value("Stage", number(state.questStage))
-                    }
-
-                    group("Random State") {
-                        value("Game", hexWords(state.gameRng))
-                        value("Global", hexWords(state.globalRng))
+                    if let inspectorTree {
+                        if let sample = state.profileTree {
+                            InspectorTreeView(schema: inspectorTree, sample: sample, prior: previous?.profileTree ?? .unavailable)
+                        } else {
+                            Text("Inspector data is unavailable at this checkpoint.")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                        }
                         if let draws = state.rngDraws {
-                            value("Game draws", drawCount(draws.game, before: previous?.rngDraws?.game))
-                            value("Global draws", drawCount(draws.global, before: previous?.rngDraws?.global))
+                            group("RNG draws") {
+                                value("Game", drawCount(draws.game, before: previous?.rngDraws?.game))
+                                value("Global", drawCount(draws.global, before: previous?.rngDraws?.global))
+                            }
                         }
+                    } else {
+                        legacyInspection(state)
                     }
-
-                    if let slot = state.localSlot, let hunter = actor(state.players, at: slot) {
-                        group("Hunter") {
-                            actorRows(hunter, before: actor(previous?.players, at: slot), slot: slot, monster: false)
-                        }
-                    }
-                    entities(state.localSlot == nil ? "Players" : "Other players", state.players,
-                             before: previous?.players, excluding: state.localSlot)
-                    entities("Monsters", state.enemies, before: previous?.enemies, monster: true,
-                             hunter: state.localSlot.flatMap { actor(state.players, at: $0) })
                 } else {
                     Text("Checkpoint data will appear when the game starts.")
                         .font(.callout)
@@ -64,6 +59,35 @@ struct InspectorView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .background(Color.secondary.opacity(0.05))
+    }
+
+    @ViewBuilder
+    private func legacyInspection(_ state: CheckpointState) -> some View {
+        group("Quest") {
+            value("Town", number(state.town))
+            value("Number", number(state.questNumber))
+            value("Phase", number(state.questPhase))
+            value("Stage", number(state.questStage))
+        }
+
+        group("Random State") {
+            value("Game", hexWords(state.gameRng))
+            value("Global", hexWords(state.globalRng))
+            if let draws = state.rngDraws {
+                value("Game draws", drawCount(draws.game, before: previous?.rngDraws?.game))
+                value("Global draws", drawCount(draws.global, before: previous?.rngDraws?.global))
+            }
+        }
+
+        if let slot = state.localSlot, let hunter = actor(state.players, at: slot) {
+            group("Hunter") {
+                actorRows(hunter, before: actor(previous?.players, at: slot), slot: slot, monster: false)
+            }
+        }
+        entities(state.localSlot == nil ? "Players" : "Other players", state.players,
+                 before: previous?.players, excluding: state.localSlot)
+        entities("Monsters", state.enemies, before: previous?.enemies, monster: true,
+                 hunter: state.localSlot.flatMap { actor(state.players, at: $0) })
     }
 
     private func group<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
@@ -136,13 +160,29 @@ struct InspectorView: View {
             if let hunter, let distance = distanceXZ(entity, hunter) {
                 value("Hunter distance XZ", distance.formatted(.number.precision(.fractionLength(2))))
             }
-            if let parts = entity.parts?.filter({ $0.remaining != 0 || $0.cycles != 0 }), !parts.isEmpty {
-                DisclosureGroup("Part flinch thresholds") {
+            if let stamina = entity.stamina, let cap = entity.maxStamina {
+                value("Stamina", "\(stamina) / \(cap)\(delta(stamina, old?.stamina))")
+            }
+            if let buildup = entity.buildup, !buildup.isEmpty {
+                DisclosureGroup("Status buildup") {
+                    ForEach(buildup, id: \.kind) { status in
+                        let previous = old?.buildup?.first { $0.kind == status.kind }
+                        let change = delta(status.amount, previous?.amount)
+                        let active = status.active == true ? " · Active" : ""
+                        value(status.kind.capitalized, "\(status.amount) / \(status.threshold)\(change)\(active)")
+                    }
+                }
+            }
+            if let parts = entity.parts?.filter({ $0.remaining != 0 || $0.cycles != 0 || $0.severRemaining != nil }), !parts.isEmpty {
+                DisclosureGroup("Part thresholds") {
                     ForEach(parts, id: \.slot) { part in
                         let previousPart = old?.parts?.first { $0.slot == part.slot }
                         let remaining = "\(part.remaining)\(delta(part.remaining, previousPart?.remaining))"
                         let cycles = "\(part.cycles)\(delta(part.cycles, previousPart?.cycles))"
-                        value("Part \(part.slot)", "\(remaining) · Cycles \(cycles)")
+                        value("Part \(part.slot)", "Flinch \(remaining) · Cycles \(cycles)")
+                        if let sever = part.severRemaining {
+                            value("Sever remaining", "\(sever)\(delta(sever, previousPart?.severRemaining))")
+                        }
                     }
                 }
             }
@@ -153,6 +193,47 @@ struct InspectorView: View {
             if let rate = motionValue(entity.motionRateBits) { value("Animation rate", "\(rate)×") }
             if let attack = entity.meleeAttack { meleeAttack(attack) }
             if let table = entity.commandTable { commandTable(table) }
+        }
+        profileRows(entity, before: old)
+    }
+
+    @ViewBuilder
+    private func profileRows(_ entity: Actor, before: Actor?) -> some View {
+        ForEach(inspectorGroups) { group in
+            if let values = entity.profileRows?[group.id], !values.isEmpty {
+                Text(group.label).font(.caption.weight(.semibold))
+                ForEach(group.rows) { row in
+                    if let samples = values[row.id], let sample = samples.first {
+                        let old = before?.profileRows?[group.id]?[row.id]?.first
+                        value(row.label, profileText(row, sample: sample, maximum: samples.dropFirst().first, before: old))
+                    }
+                }
+            }
+        }
+    }
+
+    private func profileText(_ row: InspectorGroup.Row, sample: InspectorValue, maximum: InspectorValue?,
+                             before: InspectorValue?) -> String {
+        let precision = min(max(row.precision, 0), 6)
+        var text = profileNumber(sample, type: row.type, precision: precision)
+        if let maximum, let type = row.maxType {
+            text += " / " + profileNumber(maximum, type: type, precision: precision)
+        }
+        if let unit = row.unit, !unit.isEmpty { text += " " + unit }
+        if row.delta == true, case let .number(current) = sample, case let .number(old)? = before, current != old {
+            let difference = current - old
+            let change = profileNumber(.number(difference), type: row.type, precision: precision)
+            text += " (" + (difference > 0 ? "+" : "") + change + ")"
+        }
+        return text
+    }
+
+    private func profileNumber(_ value: InspectorValue, type: InspectorGroup.Row.ValueType, precision: Int) -> String {
+        switch value {
+        case let .boolean(flag): return flag ? "Yes" : "No"
+        case let .number(number):
+            return String(format: "%.*f", locale: Locale(identifier: "en_US_POSIX"),
+                          Int32(type == .integer ? 0 : precision), number)
         }
     }
 

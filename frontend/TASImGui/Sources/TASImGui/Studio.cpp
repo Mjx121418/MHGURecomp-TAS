@@ -67,7 +67,7 @@ void App::draw_studio() {
 
     ImGui::SameLine(0, gap);
     tas_ui_begin_panel("Inspector", 0, 0, true);
-    draw_inspector(state);
+    draw_inspector(state, previous_inspection_);
     tas_ui_end_panel();
 }
 

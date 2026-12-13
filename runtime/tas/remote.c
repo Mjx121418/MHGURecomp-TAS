@@ -9,13 +9,14 @@
 #include "../net/tas_socket.h"
 #include "control.h"
 #include "input.h"
+#include "inspector_profile.h"
 #include "trace.h"
 
 // See docs/TAS-FRONTEND-PROTOCOL.md. One socket worker owns all transport I/O.
 enum { CMD_STATE = 1, CMD_FRAME, CMD_PAUSE, CMD_RESUME, CMD_STEP, CMD_INPUT, CMD_EXPORT, CMD_STOP };
 enum { CMD_NATIVE_SAVE = 9, CMD_RECORD_FROM_HERE = 13, CMD_KEYBOARD = 16 };
 enum { REPLY_OK = 0x80, REPLY_ERROR, REPLY_STATE, REPLY_FRAME, REPLY_MOVIE };
-enum { FRAME_HEADER = 17, FRAME_WIDTH = 960, FRAME_MAX_BYTES = 32 << 20, CHECKPOINT_MAX_BYTES = 32768 };
+enum { FRAME_HEADER = 17, FRAME_WIDTH = 960, FRAME_MAX_BYTES = 32 << 20, CHECKPOINT_MAX_BYTES = 65536 };
 enum { STATE_PATH_BYTES = 4096 };
 enum { KEYBOARD_HEADER_BYTES = 5, KEYBOARD_MAX_BYTES = KEYBOARD_HEADER_BYTES + TEXTINPUT_CAPACITY - 1 };
 static const char wire_magic[] = "MHGUTAS1-UI";
@@ -24,6 +25,9 @@ static bool enabled;
 static char token[32];
 static pthread_mutex_t snapshots = PTHREAD_MUTEX_INITIALIZER;
 static char checkpoint_json[CHECKPOINT_MAX_BYTES] = "null";
+static const char *checkpoint_metadata;
+static bool checkpoint_is_tree;
+static bool sent_inspector_metadata;  // Only the socket worker accesses this flag.
 static struct {
     uint8_t *bytes;
     uint32_t size;
@@ -39,6 +43,8 @@ void tas_remote_checkpoint(uint64_t index, uint64_t tick) {
     if (!size) return;
     pthread_mutex_lock(&snapshots);
     memcpy(checkpoint_json, json, size + 1);
+    checkpoint_metadata = tas_inspector_metadata();
+    checkpoint_is_tree = tas_inspector_is_tree();
     pthread_mutex_unlock(&snapshots);
 }
 
@@ -159,25 +165,33 @@ static bool fail(TasSocket socket_fd, const char *message) {
 
 static bool send_state(TasSocket socket_fd) {
     TasControlStatus state = tas_control_status();
-    char inspection[CHECKPOINT_MAX_BYTES], body[CHECKPOINT_MAX_BYTES + 512], keyboard[72] = "";
+    char inspection[CHECKPOINT_MAX_BYTES], body[CHECKPOINT_MAX_BYTES + TAS_INSPECTOR_META_BYTES + 512], keyboard[72] = "";
+    const char *metadata = NULL, *metadata_key = "";
     if (state.keyboard_action != TI_NONE)
         snprintf(keyboard, sizeof keyboard, ",\"queuedKeyboard\":{\"prompt\":%" PRIu32 ",\"action\":%d}",
                  state.keyboard_prompt, state.keyboard_action);
     pthread_mutex_lock(&snapshots);
     memcpy(inspection, checkpoint_json, strlen(checkpoint_json) + 1);
+    if (!sent_inspector_metadata && checkpoint_metadata) {
+        metadata = checkpoint_metadata;
+        metadata_key = checkpoint_is_tree ? ",\"inspectorTree\":" : ",\"inspectorGroups\":";
+    }
     pthread_mutex_unlock(&snapshots);
     int n = snprintf(body, sizeof body,
                      "{\"mode\":\"%s\",\"checkpoint\":%" PRIu64 ",\"limit\":%" PRIu64
                      ",\"pending\":%s,\"live\":%s,\"canExport\":%s,"
-                     "\"buttons\":%" PRIu64 ",\"sticks\":[%d,%d,%d,%d],\"inspection\":%s%s%s%s}",
+                     "\"buttons\":%" PRIu64 ",\"sticks\":[%d,%d,%d,%d],\"inspection\":%s%s%s%s%s%s}",
                      state.mode, state.checkpoint, state.limit == UINT64_MAX ? 0 : state.limit,
                      state.pending ? "true" : "false", state.live ? "true" : "false",
                      tas_input_can_export() ? "true" : "false", state.input.buttons,
                      state.input.sticks[0], state.input.sticks[1], state.input.sticks[2], state.input.sticks[3], inspection,
                      tas_boot_frontend_state() ? ",\"supportsSavestates\":true" : "",
-                     !state.live ? ",\"supportsReplayRecording\":true" : "", keyboard);
+                     !state.live ? ",\"supportsReplayRecording\":true" : "", keyboard,
+                     metadata_key, metadata ? metadata : "");
     if (n < 0 || (size_t)n >= sizeof body) return fail(socket_fd, "Could not serialize the checkpoint.");
-    return reply(socket_fd, REPLY_STATE, body, (uint32_t)n);
+    bool sent = reply(socket_fd, REPLY_STATE, body, (uint32_t)n);
+    if (sent && metadata) sent_inspector_metadata = true;
+    return sent;
 }
 
 static bool send_frame(TasSocket socket_fd, uint64_t last) {

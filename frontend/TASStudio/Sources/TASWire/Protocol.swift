@@ -41,6 +41,8 @@ public struct SessionState: Decodable, Sendable {
     public let buttons: UInt16
     public let sticks: [Int16]
     public let inspection: CheckpointState?
+    public let inspectorGroups: [InspectorGroup]?
+    public let inspectorTree: InspectorTree?
     public let queuedKeyboard: QueuedKeyboard?
     public let supportsSavestates: Bool?
     public let supportsReplayRecording: Bool?
@@ -53,6 +55,35 @@ public struct SessionState: Decodable, Sendable {
     public var canRecordFromHere: Bool { supportsReplayRecording == true && mode == .paused && !pending }
 }
 
+public struct InspectorGroup: Decodable, Identifiable, Sendable {
+    public let id, label: String
+    public let rows: [Row]
+
+    public struct Row: Decodable, Identifiable, Sendable {
+        public enum ValueType: String, Decodable, Sendable {
+            case integer, float, boolean
+        }
+
+        public let id, label: String
+        public let type: ValueType
+        public let maxType: ValueType?
+        public let unit: String?
+        public let precision: Int
+        public let delta: Bool?
+    }
+}
+
+public enum InspectorValue: Decodable, Equatable, Sendable {
+    case number(Double)
+    case boolean(Bool)
+
+    public init(from decoder: Decoder) throws {
+        let value = try decoder.singleValueContainer()
+        if let boolean = try? value.decode(Bool.self) { self = .boolean(boolean) }
+        else { self = .number(try value.decode(Double.self)) }
+    }
+}
+
 public struct CheckpointState: Decodable, Sendable {
     public let index, tick: UInt64
     public let town, questNumber, questPhase, questStage: UInt32?
@@ -62,9 +93,11 @@ public struct CheckpointState: Decodable, Sendable {
     public let rngDraws: RNGDraws?
     public let keyboard: KeyboardPrompt?
     public let players, enemies: [Entity?]?
+    public let profileTree: InspectorSample?
 
     enum CodingKeys: String, CodingKey {
         case index, tick, town, players, enemies, keyboard
+        case profileTree = "profile_tree"
         case questNumber = "quest_number", questPhase = "quest_phase", questStage = "quest_stage"
         case timerBits = "timer_bits", gameRng = "game_rng", globalRng = "global_rng"
         case localSlot = "local_slot", appliedInput = "applied_input", rngDraws = "rng_draws"
@@ -99,13 +132,18 @@ public struct CheckpointState: Decodable, Sendable {
         public let networkId, maxHp, motionRateBits: UInt32?
         public let meleeAttack: MeleeAttack?
         public let commandTable: CommandTable?
+        public let stamina, maxStamina: Int?
+        public let profileRows: [String: [String: [InspectorValue]]]?
+        public let buildup: [Buildup]?
         public let parts: [Part]?
 
         enum CodingKeys: String, CodingKey {
-            case readable, zone, action, lifetime, parts
+            case readable, zone, action, lifetime, stamina, buildup, parts
             case positionBits = "position_bits", actionNo = "action_no", hpBits = "hp_bits"
             case networkId = "network_id", maxHp = "max_hp", motionRateBits = "motion_rate_bits"
             case meleeAttack = "melee_attack", commandTable = "command_table"
+            case maxStamina = "max_stamina"
+            case profileRows = "profile_rows"
         }
 
         public struct MeleeAttack: Decodable, Sendable {
@@ -133,8 +171,19 @@ public struct CheckpointState: Decodable, Sendable {
             }
         }
 
+        public struct Buildup: Decodable, Sendable {
+            public let kind: String
+            public let amount, threshold: Int
+            public let active: Bool?
+        }
+
         public struct Part: Decodable, Sendable {
             public let slot, remaining, cycles: Int
+            public let severRemaining: Int?
+
+            enum CodingKeys: String, CodingKey {
+                case slot, remaining, cycles, severRemaining = "sever_remaining"
+            }
         }
     }
 }

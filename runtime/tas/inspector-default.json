@@ -1,0 +1,397 @@
+{
+  "version": 2,
+  "main_build_id": "fb08f1d20fd1204fe7070672777f869b00000000000000000000000000000000",
+  "root": "Session",
+  "types": {
+    "Session": {
+      "fields": [
+        {"id": "quest", "type": "QuestPanel", "view": {"label": "Quest", "layout": "section", "open": true}},
+        {"id": "rng", "type": "RandomState", "view": {"label": "Random State", "layout": "section", "open": true}},
+        {
+          "id": "players",
+          "offset": "0x1a85b58",
+          "type": {"pointer": {"list": {"element": {"pointer": "Hunter"}, "count": 4, "stride": 4, "offset": "0x1c", "track": "hunter"}}}
+        },
+        {
+          "id": "enemies",
+          "offset": "0x1a51fe0",
+          "type": {"pointer": {"list": {"element": {"pointer": "Monster"}, "count": 10, "stride": 4, "offset": "0x1c", "track": "monster", "identity": "work.network_id"}}},
+          "view": {"label": "Monsters", "layout": "section", "open": true, "empty": "No active monsters."}
+        },
+        {"id": "engine", "offset": "0x2326764", "type": {"pointer": "Engine"}, "view": {"layout": "hidden"}}
+      ]
+    },
+    "Engine": {
+      "fields": [
+        {"id": "step", "offset": "0x68", "type": "f32"},
+        {"id": "timers", "offset": "0x20", "type": {"list": {"element": "u32", "count": 2, "stride": 4}}}
+      ]
+    },
+    "QuestPanel": {
+      "fields": [
+        {"id": "control", "offset": "0x1a8ca48", "type": {"pointer": "Control"}},
+        {"id": "current", "offset": "0x1a8ad90", "type": {"pointer": "Quest"}}
+      ]
+    },
+    "Control": {
+      "fields": [
+        {"id": "town", "offset": "0x4c", "type": "u8", "view": {"label": "Town"}},
+        {"id": "local_slot", "offset": "0x30", "type": "u32", "view": {"layout": "hidden"}}
+      ]
+    },
+    "Quest": {
+      "fields": [
+        {"id": "number", "offset": "0xe0", "type": "u32", "view": {"label": "Number"}},
+        {"id": "phase", "offset": "0x50", "type": "u8", "view": {"label": "Phase"}},
+        {"id": "stage", "offset": "0xa4", "type": {"pointer": "QuestStage"}}
+      ]
+    },
+    "QuestStage": {
+      "fields": [
+        {"id": "id", "offset": "0x10", "type": "u8", "view": {"label": "Stage"}}
+      ]
+    },
+    "RandomState": {
+      "fields": [
+        {"id": "game", "offset": "0x1a8ca48", "type": {"pointer": "GameRandom"}},
+        {
+          "id": "global",
+          "offset": "0x1b1ebb8",
+          "type": {"list": {"element": "u32", "count": 4, "stride": 4}},
+          "view": {"label": "Global", "layout": "inline", "separator": " ", "format": "hex32"}
+        }
+      ]
+    },
+    "GameRandom": {
+      "fields": [
+        {
+          "id": "words",
+          "offset": "0x20",
+          "type": {"list": {"element": "u32", "count": 4, "stride": 4}},
+          "view": {"label": "Game", "layout": "inline", "separator": " ", "format": "hex32"}
+        }
+      ]
+    },
+    "Position": {
+      "view": {"layout": "inline", "separator": ", ", "label": "Position"},
+      "fields": [
+        {"id": "x", "type": "f32", "view": {"precision": 1}},
+        {"id": "y", "offset": "0x4", "type": "f32", "view": {"precision": 1}},
+        {"id": "z", "offset": "0x8", "type": "f32", "view": {"precision": 1}}
+      ]
+    },
+    "Hunter": {
+      "view": {"layout": "section", "label": "Hunter {slot}", "open": true},
+      "when": {"all": [{"ref": "vtable", "ge": 2097152}, {"ref": "vtable", "lt": 37748736}]},
+      "fields": [
+        {"id": "vtable", "type": "u32", "view": {"layout": "hidden"}},
+        {"id": "position", "offset": "0x40", "type": "Position"},
+        {"id": "zone", "offset": "0x1054", "type": "u8", "view": {"label": "Zone"}, "when": {"ref": "zone", "ne": 255}},
+        {"id": "action", "offset": "0x2506", "type": "HunterAction"},
+        {
+          "id": "hp",
+          "offset": "0x13d6",
+          "type": "u16",
+          "view": {"label": "HP", "delta": true},
+          "when": {"all": [{"ref": "$root.quest.control.town", "eq": 255}, {"ref": "zone", "ne": 255}]}
+        },
+        {"id": "command_id", "offset": "0x24ac", "type": "u32", "view": {"layout": "hidden"}},
+        {"id": "command_address", "offset": "0x24a8", "type": "u32", "view": {"layout": "hidden"}},
+        {"id": "command_flags", "offset": "0x24b0", "type": {"list": {"element": "u8", "count": 48, "stride": 1}}, "view": {"layout": "hidden"}},
+        {"id": "combat", "type": "HunterCombat"}
+      ]
+    },
+    "HunterAction": {
+      "view": {"layout": "inline", "separator": ":", "label": "Action"},
+      "fields": [
+        {"id": "group", "type": "u16"},
+        {"id": "number", "offset": "0x4", "type": "u16"}
+      ]
+    },
+    "HunterCombat": {
+      "when": {"all": [{"all": [{"ref": "$root.quest.control.town", "eq": 255}, {"ref": "@Hunter.zone", "ne": 255}]}, {"ref": "@Hunter.$index", "eq": {"ref": "$root.quest.control.local_slot"}}]},
+      "fields": [
+        {"id": "animation_rate", "offset": "0x50c", "type": "f32", "view": {"label": "Animation rate", "suffix": "×"}},
+        {"id": "melee", "offset": "0x3020", "type": "Melee"},
+        {"id": "command", "type": "Command", "view": {"label": "Command table", "layout": "section", "open": true}},
+        {
+          "id": "inactive_command",
+          "offset": "0x24ac",
+          "type": "u32",
+          "view": {"label": "Command table", "text": "Inactive"},
+          "when": {"any": [{"ref": "@Hunter.command_id", "eq": 0}, {"ref": "@Hunter.command_id", "eq": 9999}, {"ref": "@Hunter.command_address", "eq": 0}]}
+        }
+      ]
+    },
+    "Melee": {
+      "when": {"all": [{"ref": "enabled", "gt": 0}, {"ref": "owner", "eq": {"ref": "@Hunter.$address"}}, {"ref": "number", "ne": 65535}]},
+      "fields": [
+        {"id": "enabled", "offset": "0x5", "type": "u8", "view": {"layout": "hidden"}},
+        {"id": "owner", "offset": "0xc", "type": "u32", "view": {"layout": "hidden"}},
+        {"id": "number", "offset": "0x34", "type": "u16", "view": {"layout": "hidden"}},
+        {"id": "opens_in", "offset": "0x5c", "type": "f32", "view": {"layout": "hidden"}},
+        {"id": "active_time", "offset": "0x60", "type": "f32", "view": {"layout": "hidden"}},
+        {"id": "summary", "type": "MeleeSummary", "view": {"label": "Melee attack"}},
+        {"id": "opening", "type": "HitboxOpening", "view": {"label": "Hitbox"}, "when": {"ref": "opens_in", "gt": 0}},
+        {
+          "id": "active",
+          "offset": "0x60",
+          "type": "f32",
+          "view": {"label": "Hitbox", "prefix": "Active · ", "suffix": " remaining"},
+          "when": {"all": [{"ref": "opens_in", "le": 0}, {"ref": "active_time", "gt": 0}]}
+        },
+        {
+          "id": "elapsed",
+          "offset": "0x60",
+          "type": "f32",
+          "view": {"label": "Hitbox", "text": "Window elapsed"},
+          "when": {"all": [{"ref": "opens_in", "le": 0}, {"ref": "active_time", "le": 0}]}
+        }
+      ]
+    },
+    "MeleeSummary": {
+      "view": {"layout": "inline", "separator": ""},
+      "fields": [
+        {"id": "number", "offset": "0x34", "type": "u16", "view": {"prefix": "#"}},
+        {"id": "motion_value", "offset": "0x38", "type": "i16", "view": {"prefix": " · MV "}}
+      ]
+    },
+    "HitboxOpening": {
+      "view": {"layout": "inline", "separator": ""},
+      "fields": [
+        {"id": "opens_in", "offset": "0x5c", "type": "f32", "view": {"prefix": "Opens in "}},
+        {"id": "active_time", "offset": "0x60", "type": "f32", "view": {"prefix": " · Duration "}}
+      ]
+    },
+    "Command": {
+      "when": {"all": [{"ref": "@Hunter.command_id", "gt": 0}, {"ref": "@Hunter.command_id", "ne": 9999}, {"ref": "@Hunter.command_address", "gt": 0}]},
+      "fields": [
+        {"id": "id", "offset": "0x24ac", "type": "u32", "view": {"label": "Table ID"}},
+        {"id": "timing", "offset": "0x14d0", "type": "CommandTiming"},
+        {"id": "delay", "offset": "0x24e0", "type": "f32", "view": {"label": "Delay"}},
+        {"id": "table", "offset": "0x24a8", "type": {"pointer": "CommandTable"}}
+      ]
+    },
+    "CommandTiming": {
+      "view": {"layout": "inline", "separator": " / ", "label": "Frame / Step"},
+      "fields": [
+        {"id": "frame", "type": "f32"},
+        {"id": "step", "offset": "0x4", "type": "f32"}
+      ]
+    },
+    "CommandTable": {
+      "fields": [
+        {"id": "count", "offset": "0x8", "type": "u32", "view": {"label": "Entries"}, "when": {"ref": "count", "le": 48}},
+        {
+          "id": "latched",
+          "offset": "0x14",
+          "type": {"pointer": {"list": {"element": {"pointer": "LatchedEntry"}, "count": {"ref": "@CommandTable.count", "max": 48}, "stride": 4}}},
+          "view": {"label": "Latched entries", "layout": "inline", "separator": ", ", "empty": "None"}
+        },
+        {
+          "id": "entries",
+          "offset": "0x14",
+          "type": {"pointer": {"list": {"element": {"pointer": "CommandEntry"}, "count": {"ref": "@CommandTable.count", "max": 48}, "stride": 4}}}
+        }
+      ]
+    },
+    "LatchedEntry": {
+      "view": {"text": "{index}"},
+      "when": {"all": [{"ref": "enabled", "gt": 0}, {"ref": "@Hunter.command_flags.$index", "gt": 0}]},
+      "fields": [
+        {"id": "enabled", "offset": "0x4", "type": "u8", "view": {"layout": "hidden"}}
+      ]
+    },
+    "CommandEntry": {
+      "view": {"layout": "inline", "separator": " · ", "label": "Entry {index}"},
+      "fields": [
+        {"id": "enabled", "offset": "0x4", "type": "u8", "view": {"layout": "hidden"}},
+        {"id": "pre", "offset": "0xc", "type": "f32", "view": {"label": "PreFrame"}},
+        {"id": "start", "offset": "0x10", "type": "f32", "view": {"label": "StartFrame"}},
+        {"id": "end", "offset": "0x14", "type": "f32", "view": {"label": "EndFrame"}},
+        {
+          "id": "latched",
+          "offset": "0x4",
+          "type": "u8",
+          "view": {"text": "Latched"},
+          "when": {"all": [{"ref": "enabled", "gt": 0}, {"ref": "@Hunter.command_flags.$index", "gt": 0}]}
+        }
+      ]
+    },
+    "Monster": {
+      "view": {"layout": "section", "label": "Monster {slot}", "open": true},
+      "when": {"all": [{"ref": "vtable", "ge": 2097152}, {"ref": "vtable", "lt": 37748736}]},
+      "fields": [
+        {"id": "vtable", "type": "u32", "view": {"layout": "hidden"}},
+        {"id": "zone", "offset": "0x1054", "type": "u8", "view": {"label": "Zone"}, "when": {"ref": "zone", "ne": 255}},
+        {"id": "action", "offset": "0x73e0", "type": "MonsterAction"},
+        {"id": "work", "offset": "0x1428", "type": {"pointer": "MonsterWork"}},
+        {
+          "id": "timing",
+          "type": "MonsterTiming",
+          "view": {"label": "Timing", "layout": "stack"},
+          "when": {"all": [{"ref": "work.network_id", "lt": 10000}, {"ref": "work.hp.maximum", "gt": 0}]}
+        }
+      ]
+    },
+    "MonsterAction": {
+      "view": {"layout": "inline", "separator": ":", "label": "Action"},
+      "fields": [
+        {"id": "group", "type": "u8"},
+        {"id": "number", "offset": "0x1", "type": "u8"}
+      ]
+    },
+    "MonsterWork": {
+      "fields": [
+        {"id": "network_id", "offset": "0x1b6", "type": "u16", "view": {"label": "Network ID"}},
+        {"id": "position", "offset": "0x40", "type": "Position"},
+        {"id": "hp", "offset": "0x370", "type": "MonsterHP"},
+        {"id": "combat", "type": "MonsterCombat", "when": {"all": [{"ref": "network_id", "lt": 10000}, {"ref": "hp.maximum", "gt": 0}]}}
+      ]
+    },
+    "MonsterHP": {
+      "view": {"layout": "inline", "separator": "", "label": "HP"},
+      "fields": [
+        {"id": "current", "type": "u32", "view": {"delta": true}},
+        {"id": "maximum", "offset": "0x4", "type": "i32", "view": {"prefix": " / "}, "when": {"ref": "maximum", "gt": 0}}
+      ]
+    },
+    "MonsterCombat": {
+      "fields": [
+        {"id": "stamina", "offset": "0x506", "type": "Stamina"},
+        {"id": "buildup", "type": "Buildup", "view": {"label": "Status buildup", "layout": "section", "open": false}},
+        {
+          "id": "parts",
+          "offset": "0x3bc",
+          "type": {"list": {"element": "Part", "count": 8, "stride": 12}},
+          "view": {"label": "Part thresholds", "layout": "section", "open": false}
+        }
+      ]
+    },
+    "Stamina": {
+      "view": {"layout": "inline", "separator": "", "label": "Stamina"},
+      "when": {"ref": "maximum", "gt": 0},
+      "fields": [
+        {"id": "current", "offset": "0x2", "type": "u16", "view": {"delta": true}},
+        {"id": "maximum", "type": "u16", "view": {"prefix": " / "}}
+      ]
+    },
+    "Part": {
+      "view": {"layout": "inline", "separator": " · ", "label": "Part {index}"},
+      "when": {"any": [{"ref": "flinch", "ne": 0}, {"ref": "cycles", "ne": 0}, {"ref": "sever", "gt": 0}]},
+      "fields": [
+        {"id": "flinch", "offset": "0x2", "type": "i16", "view": {"label": "Flinch", "delta": true}},
+        {"id": "cycles", "type": "u8", "view": {"label": "Cycles", "delta": true}},
+        {"id": "sever", "offset": "0x4", "type": "i16", "view": {"label": "Sever", "delta": true}, "when": {"ref": "sever", "gt": 0}}
+      ]
+    },
+    "Buildup": {
+      "fields": [
+        {"id": "mount", "type": "Mount"},
+        {"id": "poison", "type": "Poison"},
+        {"id": "sleep", "type": "Sleep"},
+        {"id": "paralysis", "type": "Paralysis"},
+        {"id": "stun", "type": "Stun"},
+        {"id": "exhaust", "type": "Exhaust"},
+        {"id": "blast", "type": "Blast"},
+        {"id": "tranquilizer", "type": "Tranquilizer"}
+      ]
+    },
+    "Mount": {
+      "view": {"layout": "inline", "separator": "", "label": "Mount"},
+      "when": {"ref": "threshold", "gt": 0},
+      "fields": [
+        {"id": "amount", "offset": "0x5d9a", "type": "i16", "view": {"delta": true}},
+        {"id": "threshold", "offset": "0x5d9c", "type": "i16", "view": {"prefix": " / "}}
+      ]
+    },
+    "Poison": {
+      "view": {"layout": "inline", "separator": "", "label": "Poison"},
+      "when": {"ref": "threshold", "gt": 0},
+      "fields": [
+        {"id": "amount", "offset": "0x5c94", "type": "i16", "view": {"delta": true}},
+        {"id": "threshold", "offset": "0x5ca0", "type": "i16", "view": {"prefix": " / "}},
+        {"id": "active", "offset": "0x5e08", "type": "u8", "view": {"text": " · Active"}, "when": {"ref": "active", "eq": true}, "mask": "0x2"}
+      ]
+    },
+    "Sleep": {
+      "view": {"layout": "inline", "separator": "", "label": "Sleep"},
+      "when": {"ref": "threshold", "gt": 0},
+      "fields": [
+        {"id": "amount", "offset": "0x5c98", "type": "i16", "view": {"delta": true}},
+        {"id": "threshold", "offset": "0x5c96", "type": "i16", "view": {"prefix": " / "}},
+        {"id": "active", "offset": "0x5e08", "type": "u8", "view": {"text": " · Active"}, "when": {"ref": "active", "eq": true}, "mask": "0x1"}
+      ]
+    },
+    "Paralysis": {
+      "view": {"layout": "inline", "separator": "", "label": "Paralysis"},
+      "when": {"ref": "threshold", "gt": 0},
+      "fields": [
+        {"id": "amount", "offset": "0x5cae", "type": "i16", "view": {"delta": true}},
+        {"id": "threshold", "offset": "0x5cac", "type": "i16", "view": {"prefix": " / "}},
+        {"id": "active", "offset": "0x5e08", "type": "u8", "view": {"text": " · Active"}, "when": {"ref": "active", "eq": true}, "mask": "0x4"}
+      ]
+    },
+    "Stun": {
+      "view": {"layout": "inline", "separator": "", "label": "Stun"},
+      "when": {"ref": "threshold", "gt": 0},
+      "fields": [
+        {"id": "amount", "offset": "0x5d76", "type": "i16", "view": {"delta": true}},
+        {"id": "threshold", "offset": "0x5d78", "type": "i16", "view": {"prefix": " / "}},
+        {"id": "active", "offset": "0x5e08", "type": "u8", "view": {"text": " · Active"}, "when": {"ref": "active", "eq": true}, "mask": "0x10"}
+      ]
+    },
+    "Exhaust": {
+      "view": {"layout": "inline", "separator": "", "label": "Exhaust"},
+      "when": {"ref": "threshold", "gt": 0},
+      "fields": [
+        {"id": "amount", "offset": "0x5d82", "type": "i16", "view": {"delta": true}},
+        {"id": "threshold", "offset": "0x5d84", "type": "i16", "view": {"prefix": " / "}}
+      ]
+    },
+    "Blast": {
+      "view": {"layout": "inline", "separator": "", "label": "Blast"},
+      "when": {"ref": "threshold", "gt": 0},
+      "fields": [
+        {"id": "amount", "offset": "0x5daa", "type": "i16", "view": {"delta": true}},
+        {"id": "threshold", "offset": "0x5da8", "type": "i16", "view": {"prefix": " / "}}
+      ]
+    },
+    "Tranquilizer": {
+      "view": {"layout": "inline", "separator": "", "label": "Tranquilizer"},
+      "when": {"ref": "threshold", "gt": 0},
+      "fields": [
+        {"id": "amount", "offset": "0x5d6e", "type": "i16", "view": {"delta": true}},
+        {"id": "threshold", "offset": "0x5d6c", "type": "i16", "view": {"prefix": " / "}}
+      ]
+    },
+    "MonsterTiming": {
+      "fields": [
+        {"id": "animation", "offset": "0x4fc", "type": "f32", "view": {"label": "Animation frame"}},
+        {"id": "work", "offset": "0x1428", "type": {"pointer": "MonsterTimers"}}
+      ]
+    },
+    "MonsterTimers": {
+      "fields": [
+        {"id": "rage_state", "offset": "0x518", "type": "u8", "view": {"layout": "hidden"}},
+        {"id": "fatigue_state", "offset": "0x505", "type": "u8", "view": {"layout": "hidden"}},
+        {
+          "id": "rage",
+          "offset": "0x514",
+          "type": "f32",
+          "view": {"label": "Rage remaining", "suffix": " frames @ 60 Hz"},
+          "when": {"all": [{"ref": "rage_state", "in": [1, 2]}, {"ref": "rage", "gt": 0}]}
+        },
+        {
+          "id": "fatigue",
+          "offset": "0x50c",
+          "type": "f32",
+          "view": {"label": "Fatigue remaining", "suffix": " frames @ 60 Hz"},
+          "when": {"all": [{"ref": "fatigue_state", "eq": 2}, {"ref": "fatigue", "gt": 0}]}
+        },
+        {"id": "trap", "offset": "0x5dbc", "type": "f32", "view": {"label": "Trap remaining", "suffix": " frames @ 60 Hz"}, "when": {"ref": "trap", "gt": 0}},
+        {"id": "flash", "offset": "0x59c", "type": "f32", "view": {"label": "Flash remaining", "suffix": " frames @ 60 Hz"}, "when": {"ref": "flash", "gt": 0}}
+      ]
+    }
+  }
+}

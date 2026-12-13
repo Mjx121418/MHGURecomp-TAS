@@ -129,6 +129,16 @@ $(O)/rt/%.o: runtime/%.c $(RT_HDRS)
 	@mkdir -p $(dir $@)
 	$(CC) $(RTFLAGS) -c $< -o $@
 
+$(O)/tas-inspector-default.inc: runtime/tas/inspector-default.json
+	@mkdir -p $(dir $@)
+	od -An -v -tu1 $< > $@.bytes
+	awk '{for (i=1; i<=NF; i++) printf "%s,", $$i; print ""} END {print "0"}' $@.bytes > $@.tmp
+	rm -f $@.bytes
+	mv -f $@.tmp $@
+
+$(O)/rt/tas/inspector_profile.o: $(O)/tas-inspector-default.inc
+$(O)/rt/tas/inspector_profile.o: RTFLAGS += -I$(O)
+
 $(O)/rt/interp.o: Makefile
 $(O)/rt/interp.o: RTFLAGS += $(INTERP_FPFLAGS)
 

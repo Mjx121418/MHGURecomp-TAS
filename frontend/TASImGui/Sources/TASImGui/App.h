@@ -35,6 +35,7 @@ private:
     std::optional<tas::Launch> active_launch_, restart_;
     Phase phase_ = Phase::launcher;
     std::optional<tas::State> state_;
+    nlohmann::json previous_inspection_;
     std::optional<uint64_t> uploaded_frame_;
     std::string message_;
     std::optional<float> inspector_width_;
@@ -74,4 +75,4 @@ private:
 bool text_field(const std::string &label, std::string &value, float width, size_t capacity = 4096);
 bool button(const std::string &label, bool selected = false, float width = 0, float height = 0,
             TASButtonIcon icon = TAS_BUTTON_TEXT);
-void draw_inspector(const tas::State &state);
+void draw_inspector(const tas::State &state, const nlohmann::json &previous);

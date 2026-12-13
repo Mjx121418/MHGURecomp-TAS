@@ -72,6 +72,10 @@ State Connection::state(Command command) {
     const auto decode_input = [](const nlohmann::json &packet) {
         return Input{packet.at("buttons").get<uint16_t>(), packet.at("sticks").get<std::array<int16_t, 4>>()};
     };
+    const auto groups = json.find("inspectorGroups");
+    if (groups != json.end() && groups->is_array()) inspector_groups_ = std::make_shared<nlohmann::json>(*groups);
+    const auto tree = json.find("inspectorTree");
+    if (tree != json.end() && tree->is_object()) inspector_tree_ = std::make_shared<nlohmann::json>(*tree);
     auto inspection = json.value("inspection", nlohmann::json());
     std::optional<AppliedInput> applied_input;
     const auto applied = inspection.find("applied_input");
@@ -81,7 +85,7 @@ State Connection::state(Command command) {
     return {json.at("checkpoint").get<uint64_t>(), json.at("limit").get<uint64_t>(), json.at("mode").get<std::string>(),
             json.at("pending").get<bool>(), json.at("live").get<bool>(), json.at("canExport").get<bool>(),
             json.value("supportsSavestates", false), json.value("supportsReplayRecording", false), decode_input(json),
-            applied_input, std::move(inspection), json.value("queuedKeyboard", nlohmann::json())};
+            applied_input, std::move(inspection), json.value("queuedKeyboard", nlohmann::json()), inspector_groups_, inspector_tree_};
 }
 
 std::optional<Frame> Connection::frame(uint64_t after) {

@@ -116,16 +116,28 @@ keeps the keyboard events from the already applied intervals.
 Status includes the controller mode, current checkpoint, optional checkpoint limit (0 for
 unlimited), pending command flag, live-input flag, export availability, selected buttons
 and sticks, and the last inspection snapshot. The snapshot has its own checkpoint index
-and virtual tick so the frontend can label the values precisely. Unavailable fields
-serialize as null. The inspector uses the read-only checkpoint values also used in
-diagnostic traces.
+and virtual tick. It may include `applied_input` (zero-based interval, buttons, and
+four stick values), `keyboard`, and `rng_draws` (the observed game and global RNG calls
+since boot). The top-level buttons and sticks give the staged input.
 
-The runtime may include `applied_input` for the last completed interval, with a zero-based
-interval number, buttons, and four stick values. The top-level input is the controller's
-staged state. `rng_draws` counts calls to the observed integer RNG routine for the game
-and global streams since boot. Other game paths can also update the RNG state. Actor entries
-may include a lifetime counter and combat data such as HP, command-table and melee timing,
-and monster part thresholds. These additions are optional for older runtimes.
+With a [V2 inspector profile](TAS-INSPECTOR-PROFILE.md), the first status with
+a checkpoint includes `inspectorTree`. Cache it for the connection. It contains the
+zero-based `root` type index and a `types` array. Each type describes a `scalar`,
+a transparent pointer `target` index, a list `element` index, or an ordered `fields`
+array. Field definitions contain an `id` and a `type` index. Types and fields may
+have presentation metadata in `view`. A tracked actor list also names its `track` role.
+
+The checkpoint's `profile_tree` gives the root value. Structures are objects keyed
+by field ID. Lists are arrays and retain null slots. Scalars are numbers or booleans.
+The runtime omits fields whose visibility conditions fail and uses null for unavailable
+values. A tracked actor object also contains `_lifetime`, a counter for its array slot.
+Use it to compare snapshots of the same actor. Guest inspection metadata and values
+are independent of the replay trace.
+
+With a V1 profile or older runtime, status may instead include `inspectorGroups` and
+actor `profile_rows`. An actor's `profile_rows` maps group IDs to row IDs, and each
+visible row ID to a one- or two-element array of values with the maximum second.
+Legacy quest, RNG state, and actor properties appear directly in the checkpoint.
 
 A preview starts with the presented frame number (u64), width (u32), and height (u32), in
 big-endian order, then a one-byte channel order (0 for RGBA, 1 for BGRA). The remaining

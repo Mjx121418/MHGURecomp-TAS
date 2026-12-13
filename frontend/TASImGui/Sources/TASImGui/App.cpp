@@ -40,6 +40,7 @@ void App::start(tas::Launch launch) {
     active_launch_ = launch;
     phase_ = launch.video.empty() ? Phase::starting : Phase::exporting;
     state_.reset();
+    previous_inspection_ = nullptr;
     uploaded_frame_.reset();
     waiting_for_state_file_ = false;
     message_.clear();
@@ -68,6 +69,7 @@ void App::update_session() {
         phase_ = Phase::launcher;
         active_launch_.reset();
         state_.reset();
+        previous_inspection_ = nullptr;
         uploaded_frame_.reset();
         waiting_for_state_file_ = false;
         if (restart_) {
@@ -86,6 +88,12 @@ void App::update_session() {
         if (keyboard_id_ != id || !next->live) {
             keyboard_id_ = id;
             keyboard_text_ = id ? found->value("text", std::string{}) : std::string{};
+        }
+        if (state_ && state_->inspection.is_object() && next->inspection.is_object()) {
+            const auto before = state_->inspection.value("index", uint64_t{0});
+            const auto after = next->inspection.value("index", uint64_t{0});
+            if (before < after) previous_inspection_ = std::move(state_->inspection);
+            else if (before > after) previous_inspection_ = nullptr;
         }
         state_ = std::move(next);
         if (phase_ == Phase::starting) phase_ = Phase::studio;

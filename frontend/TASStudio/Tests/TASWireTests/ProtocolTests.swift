@@ -49,14 +49,49 @@ final class ProtocolTests: XCTestCase {
         XCTAssertNil(state.inspection?.appliedInput)
         XCTAssertNil(state.inspection?.keyboard)
         XCTAssertNil(state.inspection?.enemies?[1]?.maxHp)
+        XCTAssertNil(state.inspection?.enemies?[1]?.buildup)
+        XCTAssertNil(state.inspection?.enemies?[1]?.profileRows)
 
         var native = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
         native["supportsSavestates"] = true
+        let rows: [[String: Any]] = [["id": "rage", "label": "Rage remaining", "type": "float", "precision": 2]]
+        let groups: [[String: Any]] = [["id": "timing", "label": "Timing", "rows": rows]]
+        native["inspectorGroups"] = groups
         let nativeState = try JSONDecoder().decode(SessionState.self, from: JSONSerialization.data(withJSONObject: native))
         XCTAssertTrue(nativeState.canUseSavestates)
+        XCTAssertEqual(nativeState.inspectorGroups?.first?.rows.first?.type, .float)
         native["pending"] = true
         let busyState = try JSONDecoder().decode(SessionState.self, from: JSONSerialization.data(withJSONObject: native))
         XCTAssertFalse(busyState.canUseSavestates)
+    }
+
+    func testRecursiveInspector() throws {
+        let data = Data("""
+            {"mode":"paused","checkpoint":4,"limit":0,"pending":false,"live":true,
+             "canExport":true,"buttons":0,"sticks":[0,0,0,0],
+             "inspectorTree":{"root":0,"types":[
+               {"fields":[{"id":"monsters","type":1,"view":{"layout":"section","open":false}}]},
+               {"target":2},{"element":3,"track":"monster"},
+               {"fields":[{"id":"hp","type":4},{"id":"poisoned","type":4}]},
+               {"scalar":"integer"}
+             ]},
+             "inspection":{"index":4,"tick":19200,"rng_draws":{"game":17,"global":2},
+                           "profile_tree":{"monsters":[null,{"_lifetime":7,"hp":42,"poisoned":true}]}}}
+            """.utf8)
+        let state = try JSONDecoder().decode(SessionState.self, from: data)
+        let schema = try XCTUnwrap(state.inspectorTree)
+        let field = try XCTUnwrap(schema.definition(schema.root)?.fields?.first)
+        XCTAssertEqual(field.id, "monsters")
+        XCTAssertEqual(field.view?.open, false)
+        XCTAssertEqual(schema.definition(field.type)?.track, "monster")
+        let sample = try XCTUnwrap(state.inspection?.profileTree)
+        XCTAssertNil(sample["monsters"][0]["hp"].integer)
+        XCTAssertEqual(sample["monsters"][1]["hp"].integer, 42)
+        XCTAssertEqual(sample["monsters"][1]["_lifetime"].integer, 7)
+        if case .boolean(true) = sample["monsters"][1]["poisoned"] {} else {
+            XCTFail("Expected a typed boolean field")
+        }
+        XCTAssertEqual(state.inspection?.rngDraws?.game, 17)
     }
 
     func testExpandedInspection() throws {
@@ -70,7 +105,13 @@ final class ProtocolTests: XCTestCase {
                          "command_table":{"table_id":2004,"active":true,"frame_step_bits":[0,1065353216],
                                           "entry_count":2,"matched_entries":[1],"entry_timing_bits":[null,[0,1065353216,1073741824]]}}],
              "enemies":[{"readable":true,"lifetime":2,"network_id":4,"hp_bits":1350,"max_hp":1360,
-                         "parts":[{"slot":2,"remaining":-1,"cycles":3}]}]}
+                         "stamina":710,"max_stamina":1000,
+                         "profile_rows":{"monster_timing":{"animation":[38.5],"rage":[1200],
+                                                          "fatigue":[600],"trap":[250],"flash":[99.5]},
+                                         "status":{"active":[true],"mount":[35,80]}},
+                         "buildup":[{"kind":"mount","amount":35,"threshold":80},
+                                    {"kind":"paralysis","amount":0,"threshold":125,"active":true}],
+                         "parts":[{"slot":2,"remaining":-1,"cycles":3,"sever_remaining":50}]}]}
             """.utf8)
         let inspection = try JSONDecoder().decode(CheckpointState.self, from: data)
         XCTAssertEqual(inspection.localSlot, 0)
@@ -91,8 +132,24 @@ final class ProtocolTests: XCTestCase {
         XCTAssertEqual(monster.lifetime, 2)
         XCTAssertEqual(monster.networkId, 4)
         XCTAssertEqual(monster.maxHp, 1360)
+        XCTAssertEqual(monster.stamina, 710)
+        XCTAssertEqual(monster.maxStamina, 1000)
+        let timing = try XCTUnwrap(monster.profileRows?["monster_timing"])
+        XCTAssertEqual(timing["animation"], [.number(38.5)])
+        XCTAssertEqual(timing["rage"], [.number(1200)])
+        XCTAssertEqual(timing["fatigue"], [.number(600)])
+        XCTAssertEqual(timing["trap"], [.number(250)])
+        XCTAssertEqual(timing["flash"], [.number(99.5)])
+        XCTAssertEqual(monster.profileRows?["status"]?["active"], [.boolean(true)])
+        XCTAssertEqual(monster.profileRows?["status"]?["mount"], [.number(35), .number(80)])
+        XCTAssertEqual(monster.buildup?.map(\.kind), ["mount", "paralysis"])
+        XCTAssertEqual(monster.buildup?.first?.amount, 35)
+        XCTAssertEqual(monster.buildup?.first?.threshold, 80)
+        XCTAssertNil(monster.buildup?.first?.active)
+        XCTAssertEqual(monster.buildup?.last?.active, true)
         XCTAssertEqual(monster.parts?.first?.remaining, -1)
         XCTAssertEqual(monster.parts?.first?.cycles, 3)
+        XCTAssertEqual(monster.parts?.first?.severRemaining, 50)
     }
 
     func testReplayMovieIntervalCount() throws {

@@ -5,6 +5,7 @@
 #include "../rt.h"
 #include "../hle/input.h"
 #include "../textinput.h"
+#include "inspector_tree.h"
 #include "trace.h"
 
 static FILE *trace;
@@ -41,11 +42,25 @@ void tas_trace_observe(TasSchedObservation kind, uint64_t tick, uint64_t id, uin
             names[kind], tick, id, detail);
 }
 
-static bool read_guest(uint32_t base, uint32_t offset, void *out, uint32_t size) {
+static bool read_address(uint32_t base, uint32_t offset, void *out, uint32_t size) {
     uint64_t addr = (uint64_t)base + offset;
-    if (!base || !kernel_mapped(addr, size)) return false;
+    if (!kernel_mapped(addr, size)) return false;
     memcpy(out, G2H((uint32_t)addr), size);
     return true;
+}
+
+static bool read_guest(uint32_t base, uint32_t offset, void *out, uint32_t size) {
+    return base && read_address(base, offset, out, size);
+}
+
+static uint64_t track_actor(bool monster, unsigned slot, uint32_t address, uint32_t vtable, uint32_t id) {
+    ActorIdentity *identity = monster ? &enemies[slot] : &players[slot];
+    if (address && (identity->address != address || identity->vtable != vtable || identity->network_id != id))
+        identity->lifetime++;
+    identity->address = address;
+    identity->vtable = vtable;
+    identity->network_id = id;
+    return identity->lifetime;
 }
 
 static uint32_t pointer(uint32_t base, uint32_t offset) {
@@ -187,14 +202,61 @@ static void hunter_combat(TraceOutput *out, uint32_t hunter) {
 }
 
 static void monster_parts(TraceOutput *out, uint32_t info) {
-    // 0x2986a0 depletes the primary threshold. The preceding byte counts depletion cycles.
+    // 0x2986a0 applies damage to the flinch (+2) and sever (+4) thresholds.
+    // The first byte counts flinch-threshold depletions.
     uint8_t parts[8][12];
     if (!read_guest(info, 0x3bc, parts, sizeof parts)) return;
     trace_printf(out, ",\"parts\":[");
     for (unsigned i = 0; i < sizeof parts / sizeof parts[0]; i++) {
-        int16_t remaining;
+        int16_t remaining, sever;
         memcpy(&remaining, parts[i] + 2, sizeof remaining);
-        trace_printf(out, "%s{\"slot\":%u,\"remaining\":%d,\"cycles\":%u}", i ? "," : "", i, (int)remaining, (unsigned)parts[i][0]);
+        memcpy(&sever, parts[i] + 4, sizeof sever);
+        trace_printf(out, "%s{\"slot\":%u,\"remaining\":%d,\"cycles\":%u", i ? "," : "", i, (int)remaining, (unsigned)parts[i][0]);
+        if (sever > 0) trace_printf(out, ",\"sever_remaining\":%d", (int)sever);
+        trace_printf(out, "%c", '}');
+    }
+    trace_printf(out, "%c", ']');
+}
+
+static void monster_combat(TraceOutput *out, uint32_t info) {
+    // 0x2bd260 changes stamina, taking the cap from 0x506 via 0x2bd494.
+    uint16_t stamina[2];
+    if (read_guest(info, 0x506, stamina, sizeof stamina) && stamina[0])
+        trace_printf(out, ",\"stamina\":%u,\"max_stamina\":%u", (unsigned)stamina[1], (unsigned)stamina[0]);
+
+    // 0x29a34c selects hit reactions and 0x2aab9c handles blast. The counters and
+    // thresholds are signed halfwords. An unconfigured threshold is often -1.
+    static const struct {
+        const char *kind;
+        uint16_t amount, threshold;
+        uint8_t active_mask;
+    } buildup[] = {
+        {"mount",        0x5d9a, 0x5d9c, 0},
+        {"poison",       0x5c94, 0x5ca0, 0x02},
+        {"sleep",        0x5c98, 0x5c96, 0x01},
+        {"paralysis",    0x5cae, 0x5cac, 0x04},
+        {"stun",         0x5d76, 0x5d78, 0x10},
+        {"exhaust",      0x5d82, 0x5d84, 0},
+        {"blast",        0x5daa, 0x5da8, 0},
+        {"tranquilizer", 0x5d6e, 0x5d6c, 0},
+    };
+    enum { BUILDUP_START = 0x5c94, ACTIVE_STATUS = 0x5e08 };
+    uint8_t status[ACTIVE_STATUS - BUILDUP_START + 1];
+    if (!read_guest(info, BUILDUP_START, status, sizeof status)) return;
+    uint8_t active = status[ACTIVE_STATUS - BUILDUP_START];
+    trace_printf(out, ",\"buildup\":[");
+    bool first = true;
+    for (unsigned i = 0; i < sizeof buildup / sizeof buildup[0]; i++) {
+        int16_t amount, threshold;
+        memcpy(&amount, status + (buildup[i].amount - BUILDUP_START), sizeof amount);
+        memcpy(&threshold, status + (buildup[i].threshold - BUILDUP_START), sizeof threshold);
+        if (threshold <= 0) continue;
+        trace_printf(out, "%s{\"kind\":\"%s\",\"amount\":%d,\"threshold\":%d",
+                     first ? "" : ",", buildup[i].kind, (int)amount, (int)threshold);
+        if (buildup[i].active_mask)
+            trace_printf(out, ",\"active\":%s", (active & buildup[i].active_mask) ? "true" : "false");
+        trace_printf(out, "%c", '}');
+        first = false;
     }
     trace_printf(out, "%c", ']');
 }
@@ -226,12 +288,17 @@ static void entity(TraceOutput *out, uint32_t addr, bool enemy, ActorIdentity *i
             identity->vtable = vtable;
             identity->network_id = network_id;
             trace_printf(out, ",\"lifetime\":%" PRIu64, identity->lifetime);
+            bool large = false;
             if (enemy) {
                 uint32_t max_hp;
                 if (has_id) trace_printf(out, ",\"network_id\":%u", (unsigned)network_id);
                 if (read_guest(info, 0x374, &max_hp, sizeof max_hp) && max_hp && max_hp <= INT32_MAX) {
                     trace_printf(out, ",\"max_hp\":%" PRIu32, max_hp);
-                    if (has_id && network_id < 10000) monster_parts(out, info);
+                    large = has_id && network_id < 10000;
+                    if (large) {
+                        monster_combat(out, info);
+                        monster_parts(out, info);
+                    }
                 }
             } else if (in_quest) {
                 uint8_t zone;
@@ -240,6 +307,9 @@ static void entity(TraceOutput *out, uint32_t addr, bool enemy, ActorIdentity *i
                     if (local) hunter_combat(out, addr);
                 }
             }
+            char profile[TAS_INSPECTOR_ACTOR_BYTES];
+            if (tas_inspector_actor(profile, addr, enemy, large, read_guest))
+                trace_printf(out, ",\"profile_rows\":%s", profile);
         }
     }
     trace_printf(out, "%c", '}');
@@ -273,10 +343,44 @@ static void write_keyboard(TraceOutput *out) {
     trace_printf(out, "\"}");
 }
 
+static void write_runtime_inspection(TraceOutput *out, uint64_t index) {
+    write_keyboard(out);
+    if (index > 1) {
+        InputPacket applied;
+        input_get(&applied.buttons, applied.sticks);
+        const int32_t *s = applied.sticks;
+        trace_printf(out, ",\"applied_input\":{\"interval\":%" PRIu64 ",\"buttons\":%" PRIu64
+                     ",\"sticks\":[%d,%d,%d,%d]}", index - 2, applied.buttons, s[0], s[1], s[2], s[3]);
+    }
+    if (observing_rng)
+        trace_printf(out, ",\"rng_draws\":{\"game\":%" PRIu64 ",\"global\":%" PRIu64 "}", game_draws, global_draws);
+}
+
+static void write_guest_tree(TraceOutput *out) {
+    trace_printf(out, ",\"profile_tree\":");
+    if (out->remaining < 3) return;
+    size_t count = tas_inspector_tree_write(out->next, out->remaining - 2, read_address, track_actor);
+    if (!count) {
+        static bool logged;
+        if (!logged) fprintf(stderr, "[tas] Inspector tree exceeded its checkpoint budget\n");
+        logged = true;
+        trace_printf(out, "null");
+    } else {
+        out->next += count;
+        out->remaining -= count;
+    }
+}
+
 static void write_checkpoint(TraceOutput *out, uint64_t index, uint64_t tick, bool inspection) {
+    trace_printf(out, "{\"kind\":\"checkpoint\",\"index\":%" PRIu64 ",\"tick\":%" PRIu64, index, tick);
+    if (inspection && tas_inspector_is_tree()) {
+        write_runtime_inspection(out, index);
+        write_guest_tree(out);
+        trace_printf(out, "}\n");
+        return;
+    }
     uint32_t control = pointer(GAME_CONTROL, 0), quest = pointer(QUEST_MANAGER, 0);
     uint32_t system = pointer(ENGINE_SYSTEM, 0);
-    trace_printf(out, "{\"kind\":\"checkpoint\",\"index\":%" PRIu64 ",\"tick\":%" PRIu64, index, tick);
     field(out, "town", control, 0x4c, 1);
     field(out, "quest_number", quest, 0xe0, 4);
     field(out, "quest_phase", quest, 0x50, 1);
@@ -292,19 +396,10 @@ static void write_checkpoint(TraceOutput *out, uint64_t index, uint64_t tick, bo
     uint8_t town;
     bool in_quest = false;
     if (inspection) {
-        write_keyboard(out);
         if (read_guest(control, 0x30, &local_slot, sizeof local_slot) && local_slot < PLAYER_SLOTS)
             trace_printf(out, ",\"local_slot\":%" PRIu32, local_slot);
         in_quest = read_guest(control, 0x4c, &town, sizeof town) && town == UINT8_MAX;
-        if (index > 1) {
-            InputPacket applied;
-            input_get(&applied.buttons, applied.sticks);
-            const int32_t *s = applied.sticks;
-            trace_printf(out, ",\"applied_input\":{\"interval\":%" PRIu64 ",\"buttons\":%" PRIu64
-                         ",\"sticks\":[%d,%d,%d,%d]}", index - 2, applied.buttons, s[0], s[1], s[2], s[3]);
-        }
-        if (observing_rng)
-            trace_printf(out, ",\"rng_draws\":{\"game\":%" PRIu64 ",\"global\":%" PRIu64 "}", game_draws, global_draws);
+        write_runtime_inspection(out, index);
     }
     trace_printf(out, ",\"players\":");
     entities(out, pointer(PLAYER_MANAGER, 0), PLAYER_SLOTS, false, inspection ? players : NULL, in_quest, local_slot);

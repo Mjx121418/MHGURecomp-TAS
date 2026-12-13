@@ -30,6 +30,7 @@ void tas_ui_begin_panel(const char *id, float width, float height, bool scrollba
 void tas_ui_begin_control_group(const char *id, float content_width, float padding);
 void tas_ui_end_panel(void);
 bool tas_ui_section(const char *label);
+bool tas_ui_inspector_section(const char *label, const char *id, bool open);
 void tas_ui_disable(bool disabled);
 void tas_ui_enable(void);
 enum TASButtonIcon {

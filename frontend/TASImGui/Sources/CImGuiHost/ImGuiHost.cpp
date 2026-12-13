@@ -155,6 +155,10 @@ void tas_ui_end_panel(void) { ImGui::EndChild(); }
 bool tas_ui_section(const char *label) {
     return ImGui::CollapsingHeader(label, ImGuiTreeNodeFlags_DefaultOpen);
 }
+bool tas_ui_inspector_section(const char *label, const char *id, bool open) {
+    const auto title = std::string(label) + "###" + id;
+    return ImGui::CollapsingHeader(title.c_str(), open ? ImGuiTreeNodeFlags_DefaultOpen : ImGuiTreeNodeFlags_None);
+}
 void tas_ui_disable(bool disabled) { ImGui::BeginDisabled(disabled); }
 void tas_ui_enable(void) { ImGui::EndDisabled(); }
 

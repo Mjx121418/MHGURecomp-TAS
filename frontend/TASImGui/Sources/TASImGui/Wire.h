@@ -29,6 +29,7 @@ struct State {
     Input input;
     std::optional<AppliedInput> applied_input;
     nlohmann::json inspection, queued_keyboard;
+    std::shared_ptr<const nlohmann::json> inspector_groups, inspector_tree;
 
     bool can_advance() const { return mode == "paused" && !pending && (!limit || checkpoint < limit); }
     bool can_save() const { return mode == "paused" && !pending && supports_states; }
@@ -74,6 +75,7 @@ private:
     void set_read_timeout(int seconds);
     TasSocket socket_ = TAS_SOCKET_INVALID;
     int read_timeout_ = 4;
+    std::shared_ptr<const nlohmann::json> inspector_groups_, inspector_tree_;
 };
 
 class Listener {

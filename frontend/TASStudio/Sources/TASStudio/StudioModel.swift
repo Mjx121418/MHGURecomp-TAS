@@ -21,6 +21,8 @@ final class StudioModel: ObservableObject {
 
     @Published private(set) var session: SessionState?
     @Published private(set) var previousInspection: CheckpointState?
+    @Published private(set) var inspectorGroups: [InspectorGroup] = []
+    @Published private(set) var inspectorTree: InspectorTree?
     @Published private(set) var preview: CGImage?
     @Published private(set) var previewNumber: UInt64 = 0
     @Published private(set) var active = false
@@ -86,6 +88,8 @@ final class StudioModel: ObservableObject {
         }
         session = nil
         previousInspection = nil
+        inspectorGroups = []
+        inspectorTree = nil
         preview = nil
         previewNumber = 0
         active = true
@@ -109,6 +113,8 @@ final class StudioModel: ObservableObject {
     private func receive(_ event: LocalSession.Event) {
         switch event {
         case let .state(state):
+            if let groups = state.inspectorGroups { inspectorGroups = groups }
+            if let tree = state.inspectorTree { inspectorTree = tree }
             if let restored = awaitingNativeState, state.mode == .paused {
                 awaitingNativeState = nil
                 transferringState = false
@@ -143,6 +149,8 @@ final class StudioModel: ObservableObject {
             transferringState = false
             session = nil
             previousInspection = nil
+            inspectorGroups = []
+            inspectorTree = nil
             resetKeys()
             if restartingNative { return }
             let wasLoading = awaitingNativeState != nil

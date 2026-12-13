@@ -4,6 +4,8 @@
 
 #include "mods.h"
 #include "rt.h"
+#include "tas/inspector_profile.h"
+#include "tas/remote.h"
 
 Module g_modules[8];
 int g_nmodules;
@@ -99,6 +101,7 @@ static void load_nso(Module *m, const char *path, uint32_t base) {
         }
     }
     LOG("loaded %-5s at %08x size %08x syms %u\n", m->name, base, size, m->nsyms);
+    if (base == MAIN_BASE && tas_remote_enabled()) tas_inspector_load(build_id);
     mods_patch_module(m, build_id);  // (before relocation, as on the console)
 }
 
