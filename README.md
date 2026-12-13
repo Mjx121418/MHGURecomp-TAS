@@ -1,523 +1,418 @@
-# MHGU Recomp
+# MHGURecomp-TAS
 
-A native PC port of **Monster Hunter Generations Ultimate** (Nintendo Switch, version 1.4.0), made by statically
-recompiling the game's 32-bit ARM code to C and running it on a host runtime: Switch system services and the NVN
-graphics API are reimplemented in the runtime, with Vulkan for rendering.
+Record, replay and branch tool-assisted speedruns of **Monster Hunter Generations Ultimate**
+for Nintendo Switch, version **1.4.0**. This fork builds on [MHGURecomp](https://github.com/morerokk/MHGURecomp)
+and [Vuze's macOS port](https://github.com/mhvuze/MHGURecomp/tree/macos). It runs the recompiled
+game natively. Choose [SwiftUI](#swiftui-on-macos) on macOS or
+[Dear ImGui](#dear-imgui-on-linux-macos-and-windows) on Linux, macOS, or Windows.
 
-This fork adds a deterministic TAS runtime and a [macOS TAS Studio launcher](#macos-tas-studio)
-for recording, replay, native savestates, and video export.
+[Build the game](#build-the-game) · [Build TAS Studio](#build-tas-studio) ·
+[Record your first movie](#record-your-first-movie) · [Replay and branch](#replay-and-branch) ·
+[Save and load a checkpoint](#save-and-load-a-checkpoint) · [Export MP4](#export-mp4)
 
-**No game files are included.** You need your own copy of the game, dumped from your own Switch. This project does
-not explain how to dump it and does not provide game files, keys or links to them.
+## What changed from MHGURecomp
 
-Status: fully playable, but there may be some bugs. I've played a dozen hunts with no remaining issues. Multiplayer also works.
+- **Deterministic timing.** 
+  In TAS sessions, a scheduler runs guest threads, timers, display events
+  and audio against a 19.2 MHz virtual clock.
+  You choose the starting UTC time.
+  The runtime samples controller input once per game frame interval
+  and records text entry at the game's keyboard polls.
+- **Game behavior.**
+  This fork restores the original game's frame-rate targets,
+  docked 1920×1080 rendering
+  and recompiled SDK string, memory and division routines.
+  It removes gameplay overrides such as cheats, cutscene fast-forward,
+  player-count HP scaling and multiplayer village quests.
+  TAS sessions also skip Forge plugins.
+- **TAS Studio.**
+  Both frontends launch the game in a separate process
+  and show a live preview, an on-screen controller and a read-only inspector.
+  You can step through a hunt, check RNG and
+  combat state, take over a replay and render a movie to MP4 with game audio.
+- **Native savestates.**
+  An optional build generates the code needed
+  to resume suspended game threads in a fresh process.
+  It restores guest memory, services, graphics, audio and input history.
+- **Replay verification.**
+  You can compare scheduler traces, RNG values and final saves across runs.
+  In the [Quest 425 test](docs/STATUS.md#frozen-native-tas-baseline-2026-12-03),
+  the macOS Vulkan and Linux ARM64 headless runs matched
+  across 10,777 checkpoints.
 
-## What it adds over the Switch version
+Use this fork's matching **`mhgurecomp`** runtime
+and **`mhgugame`** library with either frontend.
+The runtime implements Switch services and renders through Vulkan.
+The library contains the game's ARM code which is first translated to C and
+then compiled for your machine.
 
-- Display settings (window size and mode, VSync)
-- Supports almost every controller under the sun
-- Experimental KB+M controls
-- Mod support. The vast majority of mods work by dropping them into the `mods` folder, including Forge mods. (see [Mods](#mods))
+## Build the game
 
-## Requirements
+Run the commands from the repository root.
+The standard build supports recording, replay, branching and video export.
+If you plan to save and restore checkpoints, you can go straight to the
+[Native Savestates build](#optional-build-for-native-savestates)
+after installing dependencies.
 
-- OS: Windows 10/11 64-bit, or Linux
-- CPU: Any CPU from 2014 or newer (needs AVX2 support)
-- GPU: Any GPU from 2016 or newer (needs Vulkan 1.2 support), and at least 1GB of VRAM
-- The game files for Monster Hunter Generations Ultimate, version 1.4.0. You can extract these from your Switch or Ryujinx with patches pre-applied.
-    - (Title ID `0100770008DD8000`, the `main` executable's build ID starts with `FB08F1D20FD1204F`)
+### Game files
 
-## Installation
+**Game files and keys are not included.**
+Supply your own dump of MHGU **1.4.0**
+(title ID `0100770008DD8000`, `main` build ID beginning `FB08F1D20FD1204F`).
+Use the update's ExeFS and merge its RomFS over the base game's RomFS.
+The examples use this layout in the ignored `game/` directory.
 
-[Download the latest prebuilt release from the Releases page. Make sure you download the right ZIP file for your desired platform.](https://github.com/morerokk/MHGURecomp/releases)
-
-You need the `exefs` and `romfs` folders from Monster Hunter Generations Ultimate 1.4.0. If you are coming from Ryujinx, you can right-click the game (make sure the 1.4.0 title update is applied), and Extract the game files with the patches pre-applied.
-
-1. Extract the release zip anywhere, for example `C:\Games\MHGURecomp\`.
-2. Put the game's `exefs` and `romfs` folders in the `data` subfolder. It should look like this:
-
-   ```
-   MHGURecomp\
-     mhgurecomp.exe
-     mhgugame.dll
-     (other .dll files)
-     data\
-       exefs\
-         main
-         main.npdm
-         rtld
-         sdk
-         subsdk0
-       romfs\
-         nativeNX\
-         (the rest of the game's romfs)
-   ```
-
-   `exefs` must come from the 1.4.0 update, and `romfs` must be the base game's romfs with the update's files
-   merged over it.
-3. Start `mhgurecomp.exe`.
-
-If the files are missing or the wrong version, a message box says so.
-
-### Where things are
-
-| What | Where |
-| --- | --- |
-| Settings | `mhgurecomp.ini` next to the exe (written with the defaults on first start; delete it to reset) |
-| Save data | `%APPDATA%\MHGURecomp\save\` (kept apart from the game folder so updating the port can't touch it) |
-| Log | `log.txt` next to the exe (look here first when something goes wrong) |
-| Screenshots | `shots\` next to the exe (F12) |
-| Mods | `mods\` next to the exe: one folder per mod (see below) |
-| Shader cache | `cache\` next to the exe (safe to delete; the first minutes after that may stutter) |
-
-To move an existing Switch save over, put its `system` and `system_backup` files in
-`%APPDATA%\MHGURecomp\save\save_0\`.
-
-## Controls
-
-Almost every controller under the sun should work, as long as it has SDL support. If you really want to swap the face buttons on non-Nintendo controllers, open the .ini file and set `FaceButtons = Label`.
-
-Keyboard and mouse support (not recommended):
-
-| Key | Switch button |
-| --- | --- |
-| W A S D | left stick (hold Left Shift to walk) |
-| Mouse | right stick (camera) |
-| Left click / Right click | X / A |
-| Space / R | B / Y |
-| Q / E | L / R |
-| Tab / T | ZL / ZR |
-| Enter / Backspace | Plus / Minus |
-| Arrow keys | d-pad |
-| Ctrl / Alt | left / right stick click |
-
-Click in the game window to capture the mouse for the camera; Escape lets it go (so does switching to another
-window). `MouseSensitivity` in the ini's `[Mouse]` section sets its speed; the game's own camera options (speed,
-inverted axes) apply to it too.
-
-When the game asks for text (names, chat), the keyboard types: Enter confirms, Escape cancels, Ctrl+V pastes.
-
-Alt+Enter switches between windowed and full screen. F12 takes a screenshot.
-
-## Settings
-
-Everything is in `mhgurecomp.ini`; each setting is explained in the file itself. In short:
-
-- `[Display]`: `Mode` (Borderless / Fullscreen / Windowed) and `Resolution` (host window or fullscreen mode).
-  The game uses its original docked 1920×1080 render size.
-- `VSync` (On / Off) is under `[Performance]`. The game sets its own frame rate.
-- `[Controls]`: `FaceButtons` (Position / Label)
-- `[Mouse]`: `MouseSensitivity` (1 = default, 0.1 to 10)
-- `[Multiplayer]`: `Port`, `Join` (addresses of hosts outside your LAN)
-
-### Multiplayer
-
-Over LAN or a VLAN, this should work out of the box.
-
-Over the internet, the host needs to forward the right port (39500 TCP/UDP by default), the client needs to configure the host's IP address in their .ini file. (`Join = xxx.xxx.xxx.xxx`)
-
-Choose the "Local Wireless" multiplayer options, as this port pretends to be a local nearby Switch with a wireless connection. The online options are unavailable and are unnecessary.
-
-### Mods
-
-To install a mod, put the mod folder in `mods\`. Remove the folder to uninstall said mod. Mods are layered over the game at startup.
-- romfs mods (files that replace or add game data) are found inside the mod's folder, including the
-  `atmosphere\contents\0100770008DD8000\romfs` layout.
-- exefs patches (`.pchtxt`, `.ips`) are applied when they change data. Patches to game code can't be applied, because
-  the code is precompiled; the log lists them.
-- Forge plugins (`.nro` in `romfs\nativeNX\plugins\`) are loaded. Forge's menu with the plugins' settings opens with
-  Insert (or the key in Forge's own `config.ini`, if a mod includes Forge's files); use the mouse, keyboard or
-  controller in it. While it is open the game gets no controller input. Window positions are kept in
-  `forge_imgui.ini`.
-- The port includes a connection fix for offline play.
-
-## Building from source
-
-The build recompiles the game code from your own copy of the game. Nothing in this repository contains game code or
-data, and the build never uploads anything.
-
-### 1. Tools (Windows)
-
-1. Install [MSYS2](https://www.msys2.org/) to `C:\msys64`.
-2. In the **MSYS2 UCRT64** shell, install the compiler and libraries:
-
-   ```bash
-   pacman -S --needed make git \
-     mingw-w64-ucrt-x86_64-clang mingw-w64-ucrt-x86_64-lld mingw-w64-ucrt-x86_64-pkgconf \
-     mingw-w64-ucrt-x86_64-sdl3 mingw-w64-ucrt-x86_64-ffmpeg mingw-w64-ucrt-x86_64-shaderc \
-     mingw-w64-ucrt-x86_64-vulkan-headers mingw-w64-ucrt-x86_64-vulkan-loader \
-     mingw-w64-ucrt-x86_64-vulkan-memory-allocator
-   ```
-
-3. Install [Python](https://www.python.org/) 3.10 or newer for Windows. Then, in a Command Prompt in the repository
-   folder, make the tools' virtual environment (the Makefile uses `tools\venv` when it exists):
-
-   ```bat
-   py -3 -m venv tools\venv
-   tools\venv\Scripts\pip install -r tools\requirements.txt
-   ```
-
-### 2. Recompile and build
-
-From the UCRT64 shell, in the repository folder, with your game files in a folder holding `exefs\` and `romfs\` (as
-under "Installing a release"):
-
-```bash
-make gen GAME=/c/path/to/game      # translate the game code to C in generated/ (~300 MB)
-make -j4 GAME=/c/path/to/game      # compile everything into build/
+```text
+game/
+├── exefs/
+│   ├── main
+│   ├── main.npdm
+│   ├── rtld
+│   ├── sdk
+│   └── subsdk0
+└── romfs/
+    └── nativeNX/
+        …
 ```
 
-The first full build takes a while (about 8 minutes on a 4-core Haswell with `-j4`; more cores: higher `-j`). Later
-builds only recompile what changed.
+If the dump is elsewhere, replace `GAME=game` in every Make command
+with a relative path such as `GAME=../mhgu/game`.
+Use a path without spaces.
+The [Makefile](Makefile) runs the generator inside `tools/`
+and prepends `../` to the path.
 
-`make` turns `build\` into a ready-to-run game folder, and puts nothing else there (the compiler's own files go
-to `obj\`):
-- `mhgurecomp.exe`, the runtime;
-- `mhgugame.dll`, the recompiled game code;
-- the MSYS2 DLLs they need;
-- `data\exefs` and `data\romfs`, hard links to your game files, so they take no extra disk space.
+### Build dependencies
 
-To play from another folder, copy the contents of `build\` there; to update that folder, copy them over it (`data\`
-can be skipped when it is already there). The build never contains settings, caches, mods or logs, so your
-`mhgurecomp.ini` and the rest stay as they are. Or start `run-game.bat`: it runs `build\mhgurecomp.exe` with the
-settings, caches, `mods\` and `log.txt` in `run\` (`MHGU_HOME`), keeping `build\` clean. Starting
-`build\mhgurecomp.exe` directly also works, but then it writes those into `build\`.
+Use a 64-bit host with a Vulkan 1.2 driver.
+The default game code targets x86-64-v3 (AVX2 and FMA),
+Apple Silicon or Linux AArch64.
+Install **SDL 3.4 or newer** for both the Vulkan runtime
+and the ImGui frontend.
+Older versions lack [`SDL_SavePNG`](https://wiki.libsdl.org/SDL3/SDL_SavePNG),
+which the renderer uses for screenshots.
 
-Useful targets and options:
+#### macOS
 
-- `make test-lift`: checks the recompiler against the Unicorn CPU emulator on thousands of the game's instructions.
-- `make clean`: removes the compiled files (`obj\` and the program files in `build\`). It keeps `build\data`.
-- `GENARCH=-march=x86-64-v2`: compiles the game code without AVX2, for older CPUs. Untested.
+Install Xcode's command line tools and [Homebrew](https://brew.sh/).
+MoltenVK provides Vulkan on Apple Silicon.
+The Makefile uses `sha256sum` from
+[coreutils](https://formulae.brew.sh/formula/coreutils)
+to identify compatible builds.
 
-### Making a release
-
-A release is the contents of `build\` without the game files:
-- Include `mhgurecomp.exe`, `mhgugame.dll` and all other `.dll` files.
-- Leave out `data\`.
-
-The exe creates the `mods` folder and the ini on first start. Players then add their own `data\` as
-described above.
-
-### Linux
-
-The Windows build runs under Proton / Wine. A native Linux build is supported as well: the Makefile picks
-`runtime/platform/linux.c` when `uname -s` isn't Windows and everything else is shared. Tested on Gentoo
-x86_64 with clang under Wayland (NVIDIA). Besides `make`, `git`, `clang`, `lld` and Python 3.10 or newer it
-needs:
-
-- SDL3, the Vulkan loader and headers, shaderc and ffmpeg's avformat / avcodec / avutil — the same libraries
-  the MSYS2 list above installs, under your distro's names;
-- `vk_mem_alloc.h` (3.4.0) in `third_party/vk_mem_alloc/`, which the Makefile has on the include path (a
-  distro package that installs the header where the compiler looks by default works just as well);
-- `zenity` or `kdialog` for the dialog on a fatal error. Without either, the message goes to the terminal and
-  to `log.txt` as usual.
-
-```bash
-python3 -m venv tools/venv && tools/venv/bin/pip install -r tools/requirements.txt
-make gen GAME=../mhgu/game       # as above: the folder holding exefs/ and romfs/
-make -j8 GAME=../mhgu/game
-cd build && ./mhgurecomp
+```sh
+brew install coreutils sdl3 ffmpeg shaderc vulkan-loader vulkan-headers molten-vk python@3.12
+export PATH="$PATH:$(brew --prefix coreutils)/libexec/gnubin"
+python3.12 -m venv tools/venv
+tools/venv/bin/python -m pip install -r tools/requirements.txt
 ```
 
-`build/` becomes the game folder exactly as on Windows: `mhgurecomp`, `mhgugame.so` with the recompiled game
-code and `data/` as hard links to your game files, nothing else; the ini, caches and `mods/` are written beside
-them when it runs (`MHGU_HOME=<folder>` puts those there instead). Saves go to
-`$XDG_DATA_HOME/MHGURecomp/save`, default `~/.local/share/MHGURecomp/save` — the folder the Windows build
-keeps them in under `%APPDATA%`, same layout, so moving a save across is copying `save_0`.
+#### Linux
 
-From Windows, the Linux build can be made in WSL with Arch Linux (`wsl --install -d archlinux`), straight from the
-Windows checkout, into its own folders so the Windows build is left alone:
+Install GNU Make, Clang and Clang++, LLD, pkg-config,
+Python 3.10+ with venv and pip, and the development packages for SDL3, Vulkan headers and loader, shaderc,
+and FFmpeg
+(`libavformat`, `libavcodec`, `libavutil`).
+Check `pkg-config --modversion sdl3` if your distribution ships an older SDL.
 
-```bash
-pacman -S --needed make git clang lld python sdl3 vulkan-headers vulkan-icd-loader shaderc ffmpeg vulkan-swrast
-mkdir -p /usr/local/include/vma && cp /mnt/c/msys64/ucrt64/include/vma/vk_mem_alloc.h /usr/local/include/vma/
-make -j16 B=build-linux O=obj-linux     # in the repository, under /mnt/c/...
+```sh
+python3 -m venv tools/venv
+tools/venv/bin/python -m pip install -r tools/requirements.txt
 ```
 
-Arch has no package for `vk_mem_alloc.h`; MSYS2's (3.4.0) is the one the Windows build uses. `build-linux/data` can
-hold links to the game files (`ln -s /mnt/c/.../exefs build-linux/data/exefs`, same for `romfs`, then
-`touch build-linux/data/.complete`) instead of a second copy. It also runs there, in a WSLg window, slowly: WSL's
-own Vulkan driver (dzn, Vulkan on Direct3D 12) can't create the renderer's pipeline layouts, so use Mesa's software
-one with `VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json`. WSLg can't capture the mouse (clicks still work as
-buttons), and screenshots come out black there.
+#### Vulkan Memory Allocator on macOS and Linux
 
-### macOS
+If your system already supplies `vk_mem_alloc.h` or `vma/vk_mem_alloc.h`,
+skip this step.
+Otherwise install the header in the Makefile's local include directory.
 
-Apple Silicon, with Xcode's command line tools and [Homebrew](https://brew.sh). The Makefile picks
-`runtime/platform/darwin.c` when `uname -s` is `Darwin`; rendering goes through MoltenVK (Vulkan on Metal).
-
-```bash
-brew install sdl3 ffmpeg shaderc vulkan-loader vulkan-headers molten-vk python@3.12
-mkdir -p third_party/vk_mem_alloc && curl -fL -o third_party/vk_mem_alloc/vk_mem_alloc.h \
+```sh
+mkdir -p third_party/vk_mem_alloc
+curl -fL -o third_party/vk_mem_alloc/vk_mem_alloc.h \
   https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator/v3.4.0/include/vk_mem_alloc.h
-python3.12 -m venv tools/venv && tools/venv/bin/pip install -r tools/requirements.txt
-make gen GAME=../mhgu/game       # as above: the folder holding exefs/ and romfs/
-make -j2 GAME=../mhgu/game
-cd build && ./mhgurecomp
 ```
 
-`build/` holds `mhgurecomp`, `mhgugame.dylib` and `data/` (APFS clones of your game files: no extra disk space).
-Saves go to `~/Library/Application Support/MHGURecomp/save`, same layout as on Windows and Linux. Under lldb, the
-first touch of each guest page stops with `EXC_BAD_ACCESS`; let the runtime's handler take it with
-`process handle SIGSEGV SIGBUS -n false -p true -s false`.
+#### Windows
 
-#### Native gameplay check
-
-From the repository root, set `game` to your v1.4.0 dump. This check starts the rebuilt executable in a fresh
-directory and copies the test save from `run/save` if it exists. The run keeps its own settings, cache and log.
+In the [MSYS2](https://www.msys2.org/) **UCRT64** shell,
+install the toolchain and libraries,
+including [SDL3](https://packages.msys2.org/packages/mingw-w64-ucrt-x86_64-sdl3)
+and [Vulkan Memory Allocator](https://packages.msys2.org/packages/mingw-w64-ucrt-x86_64-vulkan-memory-allocator).
 
 ```bash
-(
-  set -e
-  set -o pipefail
-  repo="$PWD"
-  game="$(cd ../mhgu/game && pwd)"
-  make -j2 build/mhgurecomp build/mhgugame.dylib
-  mkdir -p run
-  probe="$(mktemp -d "$repo/run/native-smoke.XXXXXX")"
-  if [ -d "$repo/run/save" ]; then cp -RL "$repo/run/save" "$probe/save"; fi
-  printf 'Run directory: %s\n' "$probe"
-  cd "$probe"
-  MHGU_GAME_DIR="$game" MHGU_GAME_LIB="$repo/build/mhgugame.dylib" \
-    MHGU_CONFIG="$probe/mhgurecomp.ini" MHGU_SAVE_DIR="$probe/save" \
-    MHGU_WINDOW=960x540 MHGU_FPS=1 "$repo/build/mhgurecomp" "$game" 2>&1 | tee log.txt
-)
+pacman -S --needed make git \
+  mingw-w64-ucrt-x86_64-clang mingw-w64-ucrt-x86_64-lld mingw-w64-ucrt-x86_64-pkgconf \
+  mingw-w64-ucrt-x86_64-sdl3 mingw-w64-ucrt-x86_64-ffmpeg mingw-w64-ucrt-x86_64-shaderc \
+  mingw-w64-ucrt-x86_64-vulkan-headers mingw-w64-ucrt-x86_64-vulkan-loader \
+  mingw-w64-ucrt-x86_64-vulkan-memory-allocator
 ```
 
-Reach the title screen, load a character, start a quest from the Village or Hub, play for a while, and quit normally.
-Keep `log.txt` with the outcome of those checks. The log records bundle loading, the Vulkan device and the
-presentation rate.
+Install Python 3.10+ for Windows.
+In **Command Prompt**, create the environment where Make looks for it,
+then return to UCRT64.
 
-#### Qualify a native TAS replay
-
-Run this from a macOS terminal after building the native runtime. Give the runner a binary movie,
-its starting save directory, and the settings file used for the test.
-
-```bash
-make -j2 build/mhgurecomp build/mhgugame.dylib
-seed=/path/to/qualification-fixture
-python3.12 tools/tas_replay.py --data ../MHGURecomp/build/data \
-  --movie "$seed/input-script.bin" --save "$seed/initial-save" \
-  --config "$seed/initial-config.ini" --output run/tas-native-qualification
+```bat
+py -3 -m venv tools\venv
+tools\venv\Scripts\python.exe -m pip install -r tools\requirements.txt
 ```
 
-The runner opens two Cocoa windows in sequence, each with its own copy of the starting save and
-settings and an empty cache. It records the Vulkan device and swapchain, verifies shutdown at
-the requested checkpoint, and compares the full traces and final saves. The movie, starting
-conditions, runtime logs, `manifest.json`, and `result.json` stay in the new output directory.
-The manifest fingerprints the executable, game library, exefs, and romfs. A full run reads
-the complete dump once to hash it. Use `--checkpoints 701` to run just the opening prefix.
+### Compile mhgurecomp and mhgugame
 
-#### Pause and step a TAS session
+For the standard **Native** build, run these as two separate commands.
 
-Set `MHGU_TAS_INTERACTIVE=1` to open the game window and pause at checkpoint 1. Start from
-the repository root with a copy of a starting save. This example uses the archived
-qualification save.
-
-```bash
-make -j2 build/mhgurecomp build/mhgugame.dylib
-session="$(mktemp -d "$PWD/run/tas-control.XXXXXX")"
-cp -R run/tas-native-qualification/initial-save "$session/save"
-MHGU_TAS_INTERACTIVE=1 MHGU_SAVE_DIR="$session/save" ./build/mhgurecomp
+```sh
+make gen GAME=game
+make -j4 GAME=game
 ```
 
-With the game window focused, use these shortcuts after the first pause.
+`make gen` translates `exefs/main` and `exefs/sdk`
+into C files under `generated/`.
+The second invocation discovers those files,
+builds the runtime and library, and prepares `build/data/`.
+Without generated sources,
+the default build can finish with only the runtime.
 
-| Key | Action |
+| Platform | Game Executable | Matching game library |
+| --- | --- | --- |
+| macOS | `build/mhgurecomp` | `build/mhgugame.dylib` |
+| Linux | `build/mhgurecomp` | `build/mhgugame.so` |
+| Windows | `build/mhgurecomp.exe` | `build/mhgugame.dll` |
+
+Keep the pair together.
+Windows builds also copy the required runtime DLLs.
+For a targeted rebuild, use the output paths as Make targets.
+For example, on Linux `make -j2 build/mhgurecomp build/mhgugame.so`
+rebuilds the pair without staging data.
+
+Make stages the dump once using clones, hard links, or copies.
+Treat `build/data/` as read-only because hard-linked files
+share their contents with your dump.
+`make clean` keeps the staged data and generated sources.
+
+### Optional build for Native Savestates
+
+Set `TAS_CONTINUATIONS=1` during **both generation and compilation**.
+Use separate directories for generated code (`GEN`), objects (`O`) and binaries (`B`)
+so the two builds can coexist.
+
+```sh
+make gen GAME=game TAS_CONTINUATIONS=1 GEN=generated-native-state
+make -j4 GAME=game TAS_CONTINUATIONS=1 GEN=generated-native-state \
+  O=obj-native-graphics-state B=build-native-graphics-state
+```
+
+Choose `build-native-graphics-state/mhgurecomp`
+(or `mhgurecomp.exe`) in **Native Savestates** mode.
+Keep the default Vulkan renderer for Studio.
+`NULL_GPU=1` is for headless tests and produces no preview or video.
+
+## Build TAS Studio
+
+Choose either frontend.
+They use the same [local protocol](docs/TAS-FRONTEND-PROTOCOL.md),
+TAS movies and native state folders.
+Each saves the paths you choose beside its executable.
+
+### SwiftUI on macOS
+
+**TASStudio** requires macOS 13+ and a Swift 5.9+ toolchain.
+From the repository root,
+build and start the launcher with Swift Package Manager.
+
+```sh
+swift build --package-path frontend/TASStudio -c release --product TASStudio
+./frontend/TASStudio/.build/release/TASStudio
+```
+
+You can also build and run in one step
+with `swift run --package-path frontend/TASStudio TASStudio`.
+The launcher saves paths in `TASStudio.json`,
+with separate settings for each mode.
+
+### Dear ImGui on Linux, macOS, and Windows
+
+**TASImGui** uses CMake 3.20+, C++17, SDL 3.4+, zlib 1.2.9+
+and nlohmann-json 3.11+.
+The repository includes Dear ImGui.
+Install the additional dependencies for your platform.
+
+- **Linux** — Install CMake and the development packages for zlib and nlohmann-json.
+- **macOS** — Run `brew install cmake nlohmann-json`. The macOS SDK provides zlib.
+- **Windows** — Install CMake, Ninja, zlib
+  and [nlohmann-json](https://packages.msys2.org/packages/mingw-w64-ucrt-x86_64-nlohmann-json)
+  in UCRT64 with `pacman -S --needed mingw-w64-ucrt-x86_64-{cmake,ninja,zlib,nlohmann-json}`.
+  Add `-G Ninja` to the first command below.
+  The [Windows frontend](frontend/TASImGui/README.md) still needs native testing.
+
+```sh
+cmake -S frontend/TASImGui -B frontend/TASImGui/build -DCMAKE_BUILD_TYPE=Release
+cmake --build frontend/TASImGui/build --config Release --parallel 4
+./frontend/TASImGui/build/TASImGui
+```
+
+On Windows, run `./frontend/TASImGui/build/TASImGui.exe` from UCRT64. Set `CMAKE_PREFIX_PATH`
+if CMake cannot find libraries installed outside its search paths. The launcher saves paths
+in `TASImGui.json`. It remembers a separate executable for each mode and shares the game data path.
+
+## Use TAS Studio
+
+A **movie** is an input recording that Studio replays from boot.
+Use a **savestate** to jump straight to a checkpoint.
+It also supports exporting a movie as an **MP4** video.
+
+### Record your first movie
+
+1. Choose **Native → New Recording**.
+  If you want to use savestates,
+  choose **Native Savestates → New Recording**
+  with the [optional build](#optional-build-for-native-savestates).
+2. Set **Game Executable** to the matching `mhgurecomp` program.
+  Leave **Game Data** blank to use the adjacent `data/` folder
+  or choose the directory containing both `exefs/` and `romfs/`.
+3. Leave **Starting Save** empty for a new game
+  or select the folder containing `system` and `system_backup`.
+  Both frontends also accept its parent if it contains `save_0/system`.
+4. Set **Initial Time (UTC)** to a timestamp such as `2000-01-01T00:00:00Z` (the default).
+  Choose **Launch**. The game will pause at checkpoint 1.
+5. Click the buttons on the controller to set them as pressed.
+  Press **N** to step one frame and **P** to pause/resume.
+6. You can export the movie whenever you are paused.
+  Choose **Export Movie** and save the movie as `first.bin`.
+7. Return to the launcher with **End Session** in SwiftUI or **Close Session** in ImGui.
+
+**Export before closing.** The launcher discards its temporary working save when the session
+ends.
+A TAS movie (`MHGUTAS2`) contains the starting time, starting save,
+applied inputs and software keyboard actions.
+
+To start with a hunter from a standalone MHGURecomp installation,
+choose its save folder.
+
+| Platform | Default starting save folder |
 | --- | --- |
-| **P** | Resume from a pause or request a pause at the next frame-limiter checkpoint. |
-| **N** | Advance one frame-limiter interval from a pause. From checkpoint 1, this reaches checkpoint 2. |
+| macOS | `~/Library/Application Support/MHGURecomp/save/save_0` |
+| Linux | `~/.local/share/MHGURecomp/save/save_0` or `$XDG_DATA_HOME/MHGURecomp/save/save_0` |
+| Windows | `%APPDATA%\MHGURecomp\save\save_0` |
 
-Use the regular keyboard, mouse, or gamepad controls for gameplay. While paused, hold the
-desired controls and press **N** to apply them for the next frame interval. Continuous
-interactive play follows the game's virtual clock, including its 30 Hz and 60 Hz intervals.
-TAS samples live controls once per frame interval.
+### Controls and inspector
 
-Add `MHGU_TAS_INPUT_SCRIPT` to step through a movie using its recorded controller input.
-At the movie or checkpoint limit, the game stays paused until you close the window. A window
-close ends the session at a frame checkpoint.
+A **frame** in Studio is one interval between calls to the game's frame limiter.
+Its duration follows the game's 30 or 60 Hz target.
+Checkpoint 1 comes before input 0.
+One step reaches checkpoint 2, even if the preview has yet to show a new image.
 
-#### Record live input
-
-Add `MHGU_TAS_RECORD_INPUT=/path/to/new-input.bin` to the live interactive launch above.
-Close the window to finalize the movie after at least one frame interval. To replay it, use
-`MHGU_TAS_INPUT_SCRIPT=/path/to/new-input.bin` with a fresh copy of the same starting save
-and the same TAS settings. Each movie packet contains the buttons and stick positions applied
-for one frame interval, including intervals advanced with **N**.
-
-#### Native persistent savestates
-
-The experimental native path runs a single-player replay. It supports both
-the Vulkan renderer and the null renderer. Build with TAS continuations in separate directories
-from your regular game build. The null-renderer build isolates CPU and scheduler testing.
-
-```bash
-make gen TAS_CONTINUATIONS=1 GEN=generated-native-state GAME=../MHGURecomp/build/data
-make -j2 TAS_CONTINUATIONS=1 NULL_GPU=1 GEN=generated-native-state \
-  O=obj-native-state B=build-native-state GAME=../MHGURecomp/build/data
-```
-
-Use `MHGU_TAS_SAVE_STATE=/path/to/arena.state` and `MHGU_TAS_SAVE_CHECKPOINT=1255` during an
-automatic replay to write a state at that checkpoint. To resume in a fresh process, set
-`MHGU_TAS_LOAD_STATE=/path/to/arena.state` and supply the same build, game dump, input script,
-TAS epoch and starting save. The audio mixer resumes from its saved state and starts a fresh
-playback stream at the next audio deadline. Set `MHGU_NO_AUDIO=1` for silent playback.
-Checkpoints before choosing a hunter can qualify. The runtime rejects checkpoints during
-shutdown, movie playback, save transactions, external multiplayer, software keyboard use,
-and video export. Each parked thread and live service also needs a restore path.
-
-The following runs one uninterrupted replay that writes a state and a second process that
-loads it. It compares every replay record after the saved checkpoint and the final save
-directories. The verifier gives each process its own copy of the starting save.
-
-```bash
-python3 tools/verify-native-savestate.py \
-  --executable build-native-state/mhgurecomp --game ../MHGURecomp/build/data \
-  --input-script run/input-script.bin --save run/full-save --checkpoint 1255
-```
-
-A successful verification removes its temporary directory by default. Add `--keep` to
-retain the state, traces and logs. On failure the verifier prints the temporary directory
-so you can inspect the logs and remove superseded checkpoint archives afterward.
-
-For the Vulkan version on macOS, reuse the continuation-enabled generated code and build the
-renderer in separate output directories.
-
-```bash
-make -j2 TAS_CONTINUATIONS=1 GEN=generated-native-state \
-  O=obj-native-graphics-state B=build-native-graphics-state \
-  build-native-graphics-state/mhgurecomp build-native-graphics-state/mhgugame.dylib
-
-python3 tools/verify-native-savestate.py --graphics \
-  --executable build-native-graphics-state/mhgurecomp --game ../MHGURecomp/build/data \
-  --input-script run/input-script.bin --save run/full-save --checkpoint 1300 --checkpoints 1450
-```
-
-The graphics verifier runs headless. It compares the GPU-owned texture contents at the saved
-checkpoint and each presented frame after it, including the first. It also compares the guest
-trace and the final save directories. Use
-`--checkpoint 156 --checkpoints 250` for a shorter title-menu test.
-
-The Vulkan savestate stores logical NVN bindings and the contents of live GPU-owned textures.
-Savestate replays check guest-backed textures at their first use in each GPU submission so
-their contents can be reconstructed from guest RAM. The restored renderer builds its other
-Vulkan caches on demand. Use the same
-physical device, driver, render size and settings when loading. Multisampled GPU-owned textures
-and queued video uploads make a checkpoint unsupported.
-
-To investigate the graphics data needed at a checkpoint, add
-`MHGU_TAS_GPU_AUDIT=156,1255` to a scripted TAS run with the Vulkan renderer. The
-log lists live GPU-owned textures and reports the bytes and time for direct
-readback of single-sample images. It reports multisampled images and pending video
-uploads separately. This diagnostic runs at the chosen checkpoints and produces
-readback hashes and measurements for the graphics savestate investigation.
-
-#### macOS TAS Studio
-
-Build the game normally, then launch the SwiftUI frontend from the repository root with
-Xcode's Swift toolchain. TAS Studio requires macOS 13 or newer.
-
-```bash
-swift run --package-path frontend/TASStudio TASStudio
-```
-
-Choose **Native** or **Native Savestates** in the launcher. Choose **Game Executable**
-and **Game Data** for that mode. TAS Studio remembers these paths in `TASStudio.json`
-beside the frontend. You can leave **Game Data** empty to use the `data` folder next
-to the game executable. For a fresh session,
-set **Initial Time (UTC)** using a date and time such as `2000-01-01T00:00:00Z` or Unix seconds.
-Choose the **Starting Save** folder or its `system` file. The starting save includes the
-optional `system_backup`. Native sessions use a private working copy of the save.
-
-**Export Movie** creates an `MHGUTAS2` movie with the boot time, compressed starting save,
-and input stream. **Replay Movie** requires this format and uses the embedded starting
-data automatically, including for MP4 export. Direct runtime launches still take a raw
-input stream through `MHGU_TAS_INPUT_SCRIPT`.
-
-The controller panel's **Software keyboard** field is enabled when the game opens
-an inline keyboard in a live session. Select **Set Text** to update the game's text,
-**Confirm** to submit it, or **Cancel** to dismiss the prompt. Selecting a new
-action replaces the queued one. Click the selected action again to clear it.
-When paused, step or resume to apply the queued action. Exported movies replay
-the applied actions at the recorded game polls.
-
-For a native replay, **Pause After Frames** counts recorded input intervals. Leave it
-blank to play the whole movie or enter `0` to pause before the first input. At a paused
-checkpoint, **Record from Here** enables live control and keeps the replayed portion as the
-prefix of the new recording. Export the result with **Export Movie**. A branched movie
-replays from the same starting save and TAS settings as the source movie.
-
-**Native Savestates** uses the Vulkan build compiled with `TAS_CONTINUATIONS=1` in
-`build-native-graphics-state`. Choose **New Recording**, **Replay Movie**, or **Load State**.
-Pause at a checkpoint and choose **Save State** to create a
-`.mhgu-state` folder containing the native checkpoint and a copy of the session's working
-game save. Choose the folder with **Load State** in the toolbar or the launcher. The
-frontend starts a fresh game process and opens it paused at the saved checkpoint.
-Resume to hear audio from the next mixer block. Counted Step is silent. **Export Movie**
-includes the input prefix and the starting data retained by the state. States created
-before movie starting data was recorded can export legacy inputs for replay with the
-original starting save and time.
-
-Use the same continuation-enabled build, game dump, renderer, and render settings to
-load a state. The native checkpoint restrictions above also apply in TAS Studio.
-
-Native replay waits for shader and pipeline builds needed by its draws and dispatches.
-For video export, build the native runtime with `make -j2 build/mhgurecomp build/mhgugame.dylib`
-on macOS and select the rebuilt `build/mhgurecomp` in the launcher. Enable
-**Export MP4**, choose **Export Video**, and pick a new `.mp4` path.
-The game replays to the selected frame interval or the end of the movie and streams its
-full-resolution presented frames and game audio to FFmpeg. The MP4 contains H.264 video
-and 48 kHz stereo AAC audio on the same virtual timeline. FFmpeg must have the `libx264`
-and `aac` encoders. Put it on `PATH` or set `MHGU_TAS_FFMPEG` to its executable path. The launcher publishes
-the MP4 once the replay and encoder both finish successfully.
-
-You can also pass a game executable as a positional argument
-to start it directly with the environment supplied on the command line. The game runs
-in its own process. The studio shows its preview, on-screen controller, and the read-only checkpoint
-inspector. Click or drag in either stick pad to set its position. Enter a raw value
-from -32767 to 32767 in an X or Y field and press Return for precise adjustment.
-Use the toolbar to pause, resume, or step a specified number of frames. **P**
-toggles pause and **N** advances one frame. While paused, **Export Movie** saves the inputs
-applied since launch along with the captured starting save and time. Start a recording
-from the launcher to capture both.
-
-The [frontend protocol](docs/TAS-FRONTEND-PROTOCOL.md) carries controller commands,
-checkpoint values, preview frames, and input movies over a loopback connection.
-Run `swift test --package-path frontend/TASStudio` for the wire tests. On a logged-in
-Mac, run the full suite with your game build, the v1.4.0 game dump, and the archived
-qualification save. This example uses the dump from the sibling `MHGURecomp` checkout.
-
-```bash
-MHGU_GAME_DIR="$PWD/../MHGURecomp/build/data" \
-MHGU_STUDIO_TEST_GAME="$PWD/build/mhgurecomp" \
-MHGU_STUDIO_TEST_SAVE="$PWD/run/tas-native-qualification/initial-save" \
-MHGU_STUDIO_TEST_RENDERER=1 \
-swift test --package-path frontend/TASStudio
-```
-
-Use the directory containing `exefs` and `romfs` for `MHGU_GAME_DIR`. If your checkout
-lacks the archive, set `MHGU_STUDIO_TEST_SAVE` to your saved game's root directory,
-the one containing `save_0`. The tests copy that directory before launching the game.
-The macOS acceptance test opens the SwiftUI window, receives a game preview, steps
-the game, exports an input movie, and resumes and pauses the same session.
-
-## Repository layout
-
-| Folder | What's in it |
+| Control | Action |
 | --- | --- |
-| `tools/` | the recompiler: `lifter.py` (ARM to C), `neon.py` (NEON / VFP), `gen.py` (whole modules), `nso.py`, test and research tools |
-| `runtime/` | the host side: CPU state, kernel and threads, Switch services (`services/`, `hle/`), networking (`net/`), the NVN graphics API on Vulkan (`nvn/`), settings, input, mods |
-| `docs/` | `STATUS.md`: progress, design notes, reverse-engineering findings, debug options |
-| `extras/` | `cheats/` contains historical cheat-code examples |
+| **P** or **Pause / Resume** | Run in real time or pause at the next checkpoint. |
+| **N** | Advance one interval while paused, regardless of the step count. |
+| **Step** and the frame count | Advance the chosen number of intervals. Live input stays fixed throughout the step. Stepping is silent. |
+| On-screen buttons | Click to hold, click again to release. **Clear Input** resets the buttons and sticks. |
+| Stick pads and X/Y fields | Drag or enter an integer from `-32767` to `32767` per axis. |
 
-## License
+In **ImGui**, use the on-screen pad for gameplay.
+**SwiftUI** also combines gamepad and keyboard input with the on-screen controls.
 
-MHGU Recomp's own code is under the MIT License (`LICENSE`). It builds on code from LAS Recomp and Forge, and
-bundles cimgui and Dear ImGui, all under the MIT License too: see `THIRD_PARTY_NOTICES`. The license does not cover
-the game or its code, including the recompiled game code a build produces (`mhgugame.dll` / `mhgugame.so`).
+| SwiftUI keys | Switch controls |
+| --- | --- |
+| **WASD** | Left stick |
+| **J / K / U / I** | A / B / X / Y |
+| **Q / E** and **T / Y** | L / R and ZL / ZR |
+| Arrow keys | D-pad |
+| **Return / Delete** | Plus / Minus |
 
-## Legal
+When the game asks for a name or other text, 
+enter it in **Software keyboard**.
+Choose **Set Text** to update the field, **Confirm** to submit it
+or **Cancel** to dismiss the prompt.
+While paused, the latest action waits for **Step** or **Resume**.
+Click it again to clear it.
 
-This project is not affiliated with or endorsed by Capcom or Nintendo. Monster Hunter is a trademark of Capcom. The
-repository contains no game code, data or keys; the build reads them from a copy you provide. Please support the
-developers by owning the game.
+The **Inspector** shows **Staged** input for the next interval
+and **Applied** input for the last one.
+Expand the quest, RNG, hunter and monster sections to check values
+such as HP, position and action.
+To customize the fields, copy the [default profile](runtime/tas/inspector-default.json)
+to `tas-inspector.json` beside `mhgurecomp` and start a new session.
+See [inspector profiles](docs/TAS-INSPECTOR-PROFILE.md) for the schema and override path.
+
+### Replay and branch
+
+Choose **Replay Movie** in either mode,
+select a TAS movie file under **Input Movie** and choose **Launch**.
+Studio uses the embedded save and time.
+Keep the game build, data and settings
+consistent with the recording for reproducible playback.
+
+**Pause After Frames** sets the replay limit in input intervals.
+Leave it blank to play to the end, enter `0` to pause before any input
+or enter `120` to stop at checkpoint 121.
+
+While paused, **Record from Here** keeps the inputs already played
+and gives you live control.
+
+### Save and load a checkpoint
+
+In **Native Savestates** mode,
+pause a recording or replay and choose **Save State**.
+Give it a name such as `Before quest.mhgu-state`.
+Keep the whole folder together.
+It contains `checkpoint.state`, the working `save/`
+and the movie's starting data in `movie-start.bin`.
+
+Choose **Load State** in the launcher or the paused toolbar and select the **folder**.
+Studio starts a fresh process, paused with live controls at the saved checkpoint.
+**Export Movie** includes the inputs played before the checkpoint.
+
+Savestates are experimental.
+Use the same runtime and library build, game dump, GPU, driver
+and render settings when restoring.
+Save during single-player gameplay, outside in-game video playback,
+save transactions and software keyboard prompts.
+Some threads, services or GPU states cannot be restored.
+If capture fails, advance to another checkpoint and retry.
+
+### Export MP4
+
+Choose **Native → Replay Movie**, select your TAS movie and enable **Export MP4**.
+Leave **Replay Frames** blank for the whole movie or enter a positive count to export a prefix.
+In ImGui, fill in **MP4 output** before choosing **Export Video**.
+In SwiftUI, choose **Export Video** first.
+Pick a new `.mp4` filename.
+
+The runtime sends full-resolution frames and game audio to FFmpeg.
+Install the `ffmpeg` executable with the `libx264` and `aac` encoders on `PATH`
+or set `MHGU_TAS_FFMPEG` to its full path.
+The result is H.264 video with 48 kHz stereo AAC audio.
+
+## Checks and developer tools
+
+### Native gameplay check
+
+Run `./build/mhgurecomp` on macOS or Linux, or `build\mhgurecomp.exe` on Windows, to test
+the game outside Studio. Check that you can reach the title screen, load a hunter, and enter
+a quest. A standalone launch uses normal host timing and your regular MHGURecomp save.
+
+### Automated checks
+
+- Run `swift test --package-path frontend/TASStudio` for the Swift tests or
+  `ctest --test-dir frontend/TASImGui/build -C Release --output-on-failure` for the ImGui movie tests.
+- On macOS or Linux, `tools/venv/bin/python tools/test_tas_continuation.py` checks that a test
+  thread resumes correctly in a fresh process.
+- [Replay verification](tools/tas_replay.py) compares two isolated runs and their final saves.
+  [Savestate verification](tools/verify-native-savestate.py) compares an uninterrupted run
+  with a restored one. Use `--help` for arguments and [STATUS.md](docs/STATUS.md#deterministic-scheduler-kernel-integration)
+  for the scheduler design and replay results.
+
+The runtime's `MHGU_TAS_INPUT_SCRIPT` and the verification scripts take **raw input streams**
+(`MHGUTAS1` or `MHGUINP2`). Both Studio launchers require **TAS2** for replay.
+A `.bin` extension alone doesn't distinguish them.
+See the [format description](docs/TAS-FRONTEND-PROTOCOL.md#replies).
+
+## License and credits
+
+MHGURecomp's code is under the [MIT License](LICENSE).
+See [third-party notices](THIRD_PARTY_NOTICES)
+for LAS Recomp, Forge, cimgui and Dear ImGui.
+The license excludes the game and the recompiled game code in `mhgugame`.
+
+This project is independent of Capcom and Nintendo.
+Monster Hunter is a trademark of Capcom.
